@@ -1,0 +1,13 @@
+# Loads every dashboard JSON found in ./grafana/dashboards into Grafana.
+apiVersion: 1
+
+providers:
+  - name: smart-home
+    orgId: 1
+    folder: Smart Home
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

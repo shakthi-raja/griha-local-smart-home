@@ -1,0 +1,24 @@
+# Grafana datasource provisioning — runs on every Grafana start.
+# $VAR placeholders are substituted from the container environment
+# (see the grafana service in docker-compose.yml).
+apiVersion: 1
+
+deleteDatasources:
+  - name: InfluxDB
+    orgId: 1
+
+datasources:
+  - name: InfluxDB
+    uid: influxdb-smarthome
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    isDefault: true
+    editable: false
+    jsonData:
+      version: Flux
+      organization: $INFLUX_ORG
+      defaultBucket: $INFLUX_BUCKET
+      tlsSkipVerify: true
+    secureJsonData:
+      token: $INFLUX_TOKEN

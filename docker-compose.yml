@@ -1,0 +1,153 @@
+# =====================================================================
+#  Smart Home — local server stack (Phase 1: infrastructure)
+#
+#  Everything here runs on THIS machine only. No cloud services, no
+#  internet required once the images are pulled.
+#
+#    make bootstrap   # once: creates .env + MQTT accounts
+#    make up          # start
+#    make smoke       # verify
+#    make down        # stop (data kept)
+#    make reset       # stop + DELETE all data volumes
+# =====================================================================
+
+name: smarthome
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # -------------------------------------------------------------------
+  # MQTT broker — the only bridge between the ESP32 boards and the server
+  # -------------------------------------------------------------------
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: sh-mosquitto
+    restart: unless-stopped
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      # Used by the healthcheck probe below ($$ escapes to a single $ in compose)
+      MQTT_HEALTH_USER: ${MQTT_HEALTH_USER:-health}
+      MQTT_HEALTH_PASSWORD: ${MQTT_HEALTH_PASSWORD:?MQTT_HEALTH_PASSWORD missing from .env - run ./scripts/bootstrap.sh}
+    volumes:
+      - ./mosquitto/config:/mosquitto/config:ro
+      - mosquitto-data:/mosquitto/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - mosquitto_pub -h 127.0.0.1 -p 1883 -u "$$MQTT_HEALTH_USER" -P "$$MQTT_HEALTH_PASSWORD" -t smarthome/health -m probe -q 0 >/dev/null 2>&1
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    mem_limit: 256m
+    logging: *default-logging
+
+  # -------------------------------------------------------------------
+  # MySQL — structured data: devices, rules, events, actions, users
+  # Host port 3307 because this machine already runs MariaDB on 3306.
+  # -------------------------------------------------------------------
+  mysql:
+    image: mysql:8.4.13
+    container_name: sh-mysql
+    restart: unless-stopped
+    ports:
+      - "${MYSQL_PORT:-3307}:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD missing from .env - run ./scripts/bootstrap.sh}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-smarthome}
+      MYSQL_USER: ${MYSQL_USER:-smarthome}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD missing from .env - run ./scripts/bootstrap.sh}
+      TZ: ${TZ:-Asia/Kolkata}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+05:30
+      - --max-connections=200
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    mem_limit: 1g
+    logging: *default-logging
+
+  # -------------------------------------------------------------------
+  # InfluxDB 2.x — time-series sensor readings (queried with Flux)
+  # -------------------------------------------------------------------
+  influxdb:
+    image: influxdb:2.7
+    container_name: sh-influxdb
+    restart: unless-stopped
+    ports:
+      - "${INFLUX_PORT:-8086}:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUX_USERNAME:-admin}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUX_PASSWORD:?INFLUX_PASSWORD missing from .env - run ./scripts/bootstrap.sh}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUX_ORG:-smarthome}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET:-smarthome}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?INFLUX_TOKEN missing from .env - run ./scripts/bootstrap.sh}
+      DOCKER_INFLUXDB_INIT_RETENTION: "0"
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8086/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    mem_limit: 1g
+    logging: *default-logging
+
+  # -------------------------------------------------------------------
+  # Grafana — dashboards, pre-wired to InfluxDB via provisioning
+  # -------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:latest
+    container_name: sh-grafana
+    restart: unless-stopped
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD missing from .env - run ./scripts/bootstrap.sh}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # consumed by grafana/provisioning/datasources/influxdb.yml
+      INFLUX_TOKEN: ${INFLUX_TOKEN:?INFLUX_TOKEN missing from .env - run ./scripts/bootstrap.sh}
+      INFLUX_ORG: ${INFLUX_ORG:-smarthome}
+      INFLUX_BUCKET: ${INFLUX_BUCKET:-smarthome}
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    mem_limit: 512m
+    logging: *default-logging
+
+volumes:
+  mosquitto-data:
+  mysql-data:
+  influxdb-data:
+  grafana-data:
+
+networks:
+  default:
+    name: smarthome-net

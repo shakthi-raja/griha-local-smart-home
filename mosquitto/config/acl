@@ -1,0 +1,43 @@
+# =====================================================================
+#  MQTT topic access control (Mosquitto ACL file)
+#
+#  Format:
+#    user <username>
+#    topic <read|write|readwrite> <topic-filter>
+#
+#  Keep this file in sync with packages/shared/src/mqtt.ts.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Server backend: full access (subscribes to everything, publishes
+# commands / acks / status, clears retained state when needed)
+# ---------------------------------------------------------------------
+user backend
+topic readwrite smarthome/#
+
+# ---------------------------------------------------------------------
+# Internal healthcheck probe (Docker healthcheck of the broker)
+# ---------------------------------------------------------------------
+user health
+topic write smarthome/health
+
+# ---------------------------------------------------------------------
+# ESP32 #1 — environmental sensors + motion events (publish only)
+# Must NOT be able to publish device commands.
+# ---------------------------------------------------------------------
+user esp32_sensor_01
+topic write smarthome/room1/sensors/state
+topic write smarthome/room1/events/#
+topic write smarthome/room1/system/heartbeat
+topic write smarthome/room1/system/status/esp32_sensor_01
+
+# ---------------------------------------------------------------------
+# ESP32 #2 — actuators / touch panel / gesture sensor
+# reads commands, publishes state + command acks + events
+# ---------------------------------------------------------------------
+user esp32_control_01
+topic read  smarthome/room1/devices/#
+topic write smarthome/room1/devices/#
+topic write smarthome/room1/events/#
+topic write smarthome/room1/system/heartbeat
+topic write smarthome/room1/system/status/esp32_control_01
