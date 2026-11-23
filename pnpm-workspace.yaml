@@ -1,0 +1,9 @@
+packages:
+  - "backend"
+  - "frontend"
+  - "packages/*"
+
+# pnpm >= 10 blocks postinstall scripts by default; these need theirs to
+# install their native binaries.
+allowBuilds:
+  esbuild: true

@@ -1,0 +1,27 @@
+{
+  "name": "smart-home",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Privacy-first smart home \u2014 local server (backend, dashboard, automation, local LLM)",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:api": "pnpm --filter @smarthome/api dev",
+    "start:api": "pnpm --filter @smarthome/api start",
+    "simulate": "pnpm --filter @smarthome/api simulate",
+    "dev:web": "pnpm --filter @smarthome/web dev",
+    "build:web": "pnpm --filter @smarthome/web build",
+    "typecheck": "pnpm -r typecheck",
+    "db:init": "./scripts/db-init.sh",
+    "db:demo": "./scripts/db-demo.sh",
+    "smoke": "./scripts/smoke-test.sh",
+    "api:smoke": "pnpm --filter @smarthome/api api:smoke",
+    "api": "pnpm --filter @smarthome/api start",
+    "api:dev": "pnpm --filter @smarthome/api dev",
+    "sim": "pnpm --filter @smarthome/api simulate",
+    "sim:idle": "pnpm --filter @smarthome/api exec sh -c 'SIM_MODE=idle tsx src/tools/simulator.ts'",
+    "seed:influx": "pnpm --filter @smarthome/api seed:influx"
+  }
+}
