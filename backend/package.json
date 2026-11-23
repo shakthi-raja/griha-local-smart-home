@@ -1,0 +1,31 @@
+{
+  "name": "@smarthome/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "simulate": "tsx src/tools/simulator.ts",
+    "typecheck": "tsc --noEmit",
+    "seed:influx": "tsx src/tools/seed-influx.ts",
+    "api:smoke": "tsx src/tools/api-smoke.ts"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.4.3",
+    "@influxdata/influxdb-client": "^1.35.0",
+    "@smarthome/shared": "workspace:*",
+    "dotenv": "^18.0.10",
+    "fastify": "^5.12.8",
+    "mqtt": "^5.16.1",
+    "mysql2": "^3.24.6",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "pino-pretty": "^13.2.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3"
+  }
+}

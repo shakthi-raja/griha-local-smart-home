@@ -62,6 +62,11 @@ INFLUX_TOKEN=$(rand 32)
 GRAFANA_PORT=3001
 GRAFANA_ADMIN_USER=admin
 GRAFANA_ADMIN_PASSWORD=$(rand)
+
+# ---- Backend API / Next.js frontend ----
+API_PORT=8000
+WEB_PORT=3000
+NEXT_PUBLIC_API_URL=http://localhost:8000
 EOF
   chmod 600 .env
 fi

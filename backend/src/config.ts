@@ -1,0 +1,71 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import dotenv from "dotenv";
+import { z } from "zod";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+/** Repository root (backend/src -> repo root). */
+export const REPO_ROOT = path.resolve(here, "../..");
+
+// Load the single shared .env at the repository root (shared with docker compose).
+dotenv.config({ path: path.join(REPO_ROOT, ".env") });
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  LOG_LEVEL: z.string().default("info"),
+  TZ: z.string().default("Asia/Kolkata"),
+
+  API_HOST: z.string().default("0.0.0.0"),
+  API_PORT: z.coerce.number().int().min(1).max(65535).default(8000),
+  ROOM: z.string().default("room1"),
+
+  MQTT_HOST: z.string().default("127.0.0.1"),
+  MQTT_PORT: z.coerce.number().int().default(1883),
+  MQTT_BACKEND_USER: z.string().default("backend"),
+  MQTT_BACKEND_PASSWORD: z.string().min(1),
+
+  MYSQL_HOST: z.string().default("127.0.0.1"),
+  MYSQL_PORT: z.coerce.number().int().default(3307),
+  MYSQL_DATABASE: z.string().default("smarthome"),
+  MYSQL_USER: z.string().default("smarthome"),
+  MYSQL_PASSWORD: z.string().min(1),
+
+  INFLUX_URL: z.string().default("http://127.0.0.1:8086"),
+  INFLUX_TOKEN: z.string().min(1),
+  INFLUX_ORG: z.string().default("smarthome"),
+  INFLUX_BUCKET: z.string().default("smarthome"),
+
+  SENSOR_STALE_SECONDS: z.coerce.number().int().default(300),
+  COMMAND_TIMEOUT_SECONDS: z.coerce.number().int().default(3),
+  RULE_RELOAD_INTERVAL_MS: z.coerce.number().int().default(5000),
+  RULE_TICK_INTERVAL_MS: z.coerce.number().int().default(5000),
+  ACTION_SWEEP_INTERVAL_MS: z.coerce.number().int().default(3000),
+  OVERRIDE_MINUTES: z.coerce.number().int().default(10),
+
+  OLLAMA_URL: z.string().default("http://127.0.0.1:11434"),
+  OLLAMA_MODEL: z.string().default("qwen2.5:3b-instruct"),
+  LLM_ENABLED: z
+    .string()
+    .default("false")
+    .transform((v) => v.toLowerCase() === "true" || v === "1"),
+  STT_SCRIPT: z.string().default("scripts/stt.sh"),
+  TTS_SCRIPT: z.string().default("scripts/tts.sh"),
+});
+
+const parsed = envSchema.safeParse(process.env);
+if (!parsed.success) {
+  console.error("Invalid environment configuration:");
+  for (const issue of parsed.error.issues) {
+    console.error(`  - ${issue.path.join(".")}: ${issue.message}`);
+  }
+  console.error("\nHint: run ./scripts/bootstrap.sh first (it creates .env).");
+  process.exit(1);
+}
+
+export const config = {
+  ...parsed.data,
+  REPO_ROOT,
+  ENV_FILE: path.join(REPO_ROOT, ".env"),
+} as const;
+
+export type AppConfig = typeof config;

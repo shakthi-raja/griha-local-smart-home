@@ -8,7 +8,8 @@ COMPOSE := docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db
+.PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
+        db-init db-demo api api-smoke sim sim-idle seed web stt tts
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -48,3 +49,33 @@ db: ## Open a MySQL shell on the smarthome database
 	@set -a; source .env; set +a; \
 	docker exec -it sh-mysql mysql \
 	  -u"$$MYSQL_USER" -p"$$MYSQL_PASSWORD" "$$MYSQL_DATABASE"
+
+db-init: ## Apply the MySQL schema, views/triggers/procedures and demo seed
+	./scripts/db-init.sh
+
+db-demo: ## Run the DBMS syllabus demonstration queries
+	./scripts/db-demo.sh
+
+api: ## Run the backend API in the foreground (port 8000)
+	cd backend && pnpm exec tsx src/index.ts
+
+api-smoke: ## End-to-end API + MQTT + automation test (needs 'make api')
+	cd backend && pnpm exec tsx src/tools/api-smoke.ts
+
+sim: ## Run the ESP32 simulator (realistic demo mode)
+	cd backend && pnpm exec tsx src/tools/simulator.ts
+
+sim-idle: ## Run the ESP32 simulator in deterministic mode
+	cd backend && SIM_MODE=idle pnpm exec tsx src/tools/simulator.ts
+
+seed: ## Fill InfluxDB with 48h of realistic sensor history
+	cd backend && pnpm exec tsx src/tools/seed-influx.ts
+
+web: ## Run the Next.js dashboard (port 3000)
+	cd frontend && pnpm dev
+
+stt: ## Transcribe an audio file: make stt FILE=recording.wav
+	./scripts/stt.sh "$(FILE)"
+
+tts: ## Synthesise speech: make tts TEXT="turn on the lights" OUT=/tmp/reply.wav
+	./scripts/tts.sh "$(TEXT)" "$(OUT)"
