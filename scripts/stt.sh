@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# Offline speech-to-text (whisper.cpp).
+#
+# Usage: scripts/stt.sh <input-audio-file>
+#
+# Accepts any audio/video container ffmpeg can decode, converts it to
+# 16 kHz mono 16-bit PCM in a temp file and prints the transcript on stdout.
+# All diagnostics go to stderr; a non-zero exit means transcription failed.
+#
+# Env overrides:
+#   WHISPER_MODEL    absolute path to a ggml model   (default llm/models/ggml-base.en.bin)
+#   WHISPER_THREADS  cpu threads for inference       (default: nproc)
+#   WHISPER_PROMPT   initial prompt / vocabulary bias (default: smart-home terms)
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+repo_root="$(cd "$script_dir/.." && pwd)"
+
+usage() {
+  sed -n '2,14p' "$script_path" | sed 's/^# \{0,1\}//' >&2
+}
+
+if [[ $# -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+  usage
+  exit 0
+fi
+if [[ $# -ne 1 ]]; then
+  echo "error: expected exactly 1 argument (input audio file)" >&2
+  usage
+  exit 2
+fi
+
+input="$1"
+if [[ ! -f "$input" ]]; then
+  echo "error: input audio file not found: $input" >&2
+  exit 1
+fi
+
+whisper_bin="$repo_root/llm/whisper.cpp/build/bin/whisper-cli"
+model="${WHISPER_MODEL:-$repo_root/llm/models/ggml-base.en.bin}"
+
+for required in "$whisper_bin" "$model"; do
+  if [[ ! -e "$required" ]]; then
+    echo "error: missing $required" >&2
+    echo "error: whisper.cpp/Piper files missing under llm/ (one-time offline setup needed)" >&2
+    exit 1
+  fi
+done
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "error: ffmpeg not found in PATH" >&2
+  exit 1
+fi
+
+threads="${WHISPER_THREADS:-$(nproc 2>/dev/null || echo 4)}"
+
+# Bias the decoder towards this project's vocabulary: without it the base model
+# hears "fan one" as "FAM 1"; with it it prints "fan1", which matches the
+# device names the backend expects.
+initial_prompt="${WHISPER_PROMPT-Smart home voice commands. Devices: light1, light2, light3, fan. Sensors: temperature, humidity, brightness, occupancy. Commands: turn on, turn off, set, what is, why did.}"
+
+tmp_wav="$(mktemp "${TMPDIR:-/tmp}/whisper-stt.XXXXXX.wav")"
+cleanup() { rm -f "$tmp_wav"; }
+trap cleanup EXIT INT TERM
+
+# whisper-cli only reads 16-bit PCM WAV -> normalise everything through ffmpeg.
+if ! ffmpeg -nostdin -hide_banner -loglevel error -y \
+      -i "$input" -vn -ac 1 -ar 16000 -c:a pcm_s16le "$tmp_wav"; then
+  echo "error: ffmpeg could not decode input audio: $input" >&2
+  exit 1
+fi
+
+# --no-prints keeps stdout to the transcript alone; --no-timestamps gives plain text.
+whisper_args=(
+  --model "$model"
+  --file "$tmp_wav"
+  --language en
+  --threads "$threads"
+  --no-timestamps
+  --no-prints
+)
+if [[ -n "$initial_prompt" ]]; then
+  whisper_args+=(--prompt "$initial_prompt")
+fi
+
+"$whisper_bin" "${whisper_args[@]}" 2>/dev/null \
+  | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+  | awk 'NF'   # drop blank lines and always terminate the transcript with \n

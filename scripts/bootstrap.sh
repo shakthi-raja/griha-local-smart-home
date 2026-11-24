@@ -67,6 +67,10 @@ GRAFANA_ADMIN_PASSWORD=$(rand)
 API_PORT=8000
 WEB_PORT=3000
 NEXT_PUBLIC_API_URL=http://localhost:8000
+
+# ---- Ollama (local LLM) ----
+OLLAMA_PORT=11434
+OLLAMA_MODEL=qwen2.5:3b-instruct
 EOF
   chmod 600 .env
 fi

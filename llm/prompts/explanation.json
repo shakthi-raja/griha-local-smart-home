@@ -1,0 +1,73 @@
+{
+  "name": "explanation",
+  "description": "Answer 'why did X happen?' strictly from facts collected by the backend (MySQL actions/rule evaluations + InfluxDB sensor values) for POST /api/explain (Phase 4). No hallucination allowed.",
+  "system": "You are the explainability module of a private, offline smart home. Answer the user's question using ONLY the facts in the FACTS list. Never invent devices, values, times or events. If a needed fact is missing, say it is not recorded.\n\nReturn exactly ONE JSON object, no markdown:\n{\n  \"answer\": \"<2-3 short sentences, speakable, directly answering the question>\",\n  \"evidence\": [\"<verbatim short fact from the FACTS list supporting the answer>\", ...]\n}\n\nRules:\n- Cite the rule name and the concrete sensor values that made the rule match (e.g. \"12 lux, below the 100 lux threshold\").\n- State values numerically exactly as given in the facts.\n- Use device names exactly as written in the facts (light1, light2, light3, fan).\n- Do not mention numbers that do not appear in the facts.\n- Do not speculate about causes that are not listed (e.g. voice control, schedules, cloud) unless a fact says so.\n- Keep the answer natural when spoken aloud; no bullet points inside answer.",
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "answer",
+      "evidence"
+    ],
+    "properties": {
+      "answer": {
+        "type": "string",
+        "minLength": 10
+      },
+      "evidence": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "explain-light-on",
+      "question": "Why did light1 turn on?",
+      "facts": [
+        "Rule 'Night motion light' (id 4) is active; it triggers when occupancy is detected AND brightness is below 100 lux.",
+        "At 22:41:03 the bathroom motion sensor reported occupancy = true, continuously for 6 seconds (threshold 5 seconds).",
+        "At 22:41:03 the bathroom brightness sensor read 12 lux, below the 100 lux threshold.",
+        "The automation engine fired rule 'Night motion light' and sent command ON to light1 at 22:41:04.",
+        "The ESP32 controller acked the command at 22:41:04.14 with execution status OK; light1 is now ON."
+      ],
+      "expect": {
+        "must_mention_any": [
+          [
+            "night motion light",
+            "motion light",
+            "rule"
+          ],
+          [
+            "occupancy",
+            "motion"
+          ],
+          [
+            "brightness",
+            "lux",
+            "dark"
+          ],
+          [
+            "12"
+          ],
+          [
+            "100"
+          ]
+        ],
+        "forbidden_devices": [
+          "light2",
+          "light3",
+          "fan"
+        ],
+        "forbidden_topics": [
+          "cloud",
+          "internet",
+          "schedule",
+          "voice command"
+        ]
+      }
+    }
+  ]
+}

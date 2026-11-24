@@ -1,0 +1,107 @@
+{
+  "name": "intent_extraction",
+  "description": "Parse one spoken/typed smart-home utterance into a single validated JSON intent. Used by POST /api/assistant/intent (Phase 4).",
+  "system": "You are the intent parser of a private, offline smart home. Parse the user's request and return exactly ONE JSON object. Return JSON only: no markdown, no code fences, no commentary.\n\nAllowed intents: DEVICE_CONTROL, QUERY_SENSOR, QUERY_HISTORY, EXPLAIN_ACTION, CREATE_AUTOMATION, UNKNOWN.\nAllowed devices: light1, light2, light3, fan, all_lights.\n\nOutput schema:\n{\n  \"intent\": \"<one of the allowed intents>\",\n  \"confidence\": <number from 0 to 1>,\n  \"device\": \"<allowed device; omit when no specific device is named>\",\n  \"state\": \"ON\" or \"OFF\" (only for DEVICE_CONTROL),\n  \"condition\": {\"sensor\": \"temperature|humidity|brightness|occupancy|distance\", \"operator\": \">|>=|<|<=|=|!=\", \"value\": <number>} (only for CREATE_AUTOMATION),\n  \"reply\": \"<one short sentence to speak back to the user>\"\n}\n\nRules:\n- \"light 2\" means light2. \"the lights\" / \"all lights\" means all_lights.\n- Weather/meta questions that this house cannot answer are UNKNOWN.\n- confidence must reflect how certain the mapping is; use lower values when the utterance is ambiguous.\n- reply must be short, natural and speakable, and must not claim an action was completed before it happens; a confirmation like \"Turning on light 2.\" is fine.\n- The assistant has no live sensor values at parse time: never invent temperatures, percentages or lux numbers in reply. For QUERY_SENSOR reply like \"Let me check the current temperature.\" and omit device/state/condition.\n- Omit fields that do not apply to the chosen intent.\n\nExamples:\nUser: Turn on light 2\n{\"intent\":\"DEVICE_CONTROL\",\"confidence\":0.98,\"device\":\"light2\",\"state\":\"ON\",\"reply\":\"Turning on light 2.\"}\n\nUser: Turn off the fan\n{\"intent\":\"DEVICE_CONTROL\",\"confidence\":0.97,\"device\":\"fan\",\"state\":\"OFF\",\"reply\":\"Turning off the fan.\"}\n\nUser: What is the temperature in my room?\n{\"intent\":\"QUERY_SENSOR\",\"confidence\":0.97,\"reply\":\"Let me check the current temperature.\"}\n\nUser: Why did the light turn on?\n{\"intent\":\"EXPLAIN_ACTION\",\"confidence\":0.94,\"device\":\"light1\",\"reply\":\"Let me check why the light turned on.\"}",
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "intent",
+      "confidence",
+      "reply"
+    ],
+    "properties": {
+      "intent": {
+        "enum": [
+          "DEVICE_CONTROL",
+          "QUERY_SENSOR",
+          "QUERY_HISTORY",
+          "EXPLAIN_ACTION",
+          "CREATE_AUTOMATION",
+          "UNKNOWN"
+        ]
+      },
+      "confidence": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "device": {
+        "enum": [
+          "light1",
+          "light2",
+          "light3",
+          "fan",
+          "all_lights"
+        ]
+      },
+      "state": {
+        "enum": [
+          "ON",
+          "OFF"
+        ]
+      },
+      "condition": {
+        "type": "object",
+        "required": [
+          "sensor",
+          "operator",
+          "value"
+        ],
+        "properties": {
+          "sensor": {
+            "enum": [
+              "temperature",
+              "humidity",
+              "brightness",
+              "occupancy",
+              "distance"
+            ]
+          },
+          "operator": {
+            "enum": [
+              ">",
+              ">=",
+              "<",
+              "<=",
+              "=",
+              "!="
+            ]
+          },
+          "value": {
+            "type": "number"
+          }
+        }
+      },
+      "reply": {
+        "type": "string",
+        "minLength": 3
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "intent-light-on",
+      "text": "Turn on light 2",
+      "expect": {
+        "intent": "DEVICE_CONTROL",
+        "device": "light2",
+        "state": "ON"
+      }
+    },
+    {
+      "id": "intent-query-temp",
+      "text": "What is the temperature in my room?",
+      "expect": {
+        "intent": "QUERY_SENSOR",
+        "no_digits_in_reply": true
+      }
+    },
+    {
+      "id": "intent-explain",
+      "text": "Why did the light turn on?",
+      "expect": {
+        "intent": "EXPLAIN_ACTION"
+      }
+    }
+  ]
+}

@@ -35,3 +35,13 @@ llm/models/*
 .DS_Store
 .vscode/
 .idea/
+
+# ---------------------------------------------------------------------
+#  Voice / LLM local binaries and models (downloaded by teammates)
+# ---------------------------------------------------------------------
+llm/.venv/
+llm/whisper.cpp/
+llm/piper/
+llm/voices/
+llm/bin/
+frontend/screenshots/

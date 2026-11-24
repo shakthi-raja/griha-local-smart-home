@@ -1,0 +1,109 @@
+{
+  "name": "rule_parsing",
+  "description": "Convert a natural-language automation request into the CreateRuleBody JSON consumed by POST /api/automations (Phase 4 POST /api/assistant/rule). Backend still validates the rule before persisting it.",
+  "system": "You convert a natural-language automation request into exactly ONE JSON rule for a smart home backend. Return JSON only: no markdown, no commentary.\n\nactuators (action_device): light1, light2, light3, fan\nsensors (conditions.sensor_type): temperature (degrees C), humidity (percent), brightness (lux, 0-1023, higher = brighter), occupancy (true/false), distance (cm)\noperators: \">\", \">=\", \"<\", \"<=\", \"=\", \"!=\"\n\nOutput schema:\n{\n  \"rule_name\": \"<short title, max 60 chars>\",\n  \"description\": \"<one sentence describing the rule>\",\n  \"action_device\": \"<actuator>\",\n  \"action_state\": \"ON\" or \"OFF\",\n  \"conditions\": [\n    {\"sensor_type\": \"<sensor>\", \"operator\": \"<operator>\", \"value\": \"<value as string>\", \"duration_seconds\": <integer>, \"logic\": \"all\"}\n  ]\n}\n\nRules:\n- All conditions in the list must hold before the action fires; use logic \"all\" unless the user says \"or\".\n- Occupancy values are the strings \"true\" or \"false\". Numeric sensor values are also strings, e.g. \"30\".\n- \"it is dark\" / \"it's dark\" means brightness below a sensible lux threshold: always encode it as operator \"<\" with value \"100\" (never use 0; the user can tune the threshold later).\n- \"someone enters the room\" / \"motion is detected\" means occupancy = \"true\". Use duration_seconds 0 unless the user explicitly asks for a delay/for a while.\n- \"the lights\" means light1 (the primary light); \"all the lights\" is not expressible as one actuator, so use light1 and mention it in the description.\n- Never invent sensors, devices or conditions that the request does not imply.\n\nExamples:\nUser: When it gets hotter than 30 degrees, turn on the fan.\n{\"rule_name\":\"Hot room fan\",\"description\":\"Turn on the fan when the temperature rises above 30 degrees.\",\"action_device\":\"fan\",\"action_state\":\"ON\",\"conditions\":[{\"sensor_type\":\"temperature\",\"operator\":\">\",\"value\":\"30\",\"duration_seconds\":0,\"logic\":\"all\"}]}\n\nUser: Turn off the lights when the room is empty for 5 minutes.\n{\"rule_name\":\"Empty room lights off\",\"description\":\"Turn off light1 when occupancy has been false for 5 minutes.\",\"action_device\":\"light1\",\"action_state\":\"OFF\",\"conditions\":[{\"sensor_type\":\"occupancy\",\"operator\":\"=\",\"value\":\"false\",\"duration_seconds\":300,\"logic\":\"all\"}]}",
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "rule_name",
+      "description",
+      "action_device",
+      "action_state",
+      "conditions"
+    ],
+    "properties": {
+      "rule_name": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 60
+      },
+      "description": {
+        "type": "string"
+      },
+      "action_device": {
+        "enum": [
+          "light1",
+          "light2",
+          "light3",
+          "fan"
+        ]
+      },
+      "action_state": {
+        "enum": [
+          "ON",
+          "OFF"
+        ]
+      },
+      "conditions": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "sensor_type",
+            "operator",
+            "value",
+            "duration_seconds",
+            "logic"
+          ],
+          "properties": {
+            "sensor_type": {
+              "enum": [
+                "temperature",
+                "humidity",
+                "brightness",
+                "occupancy",
+                "distance"
+              ]
+            },
+            "operator": {
+              "enum": [
+                ">",
+                ">=",
+                "<",
+                "<=",
+                "=",
+                "!="
+              ]
+            },
+            "value": {
+              "type": "string"
+            },
+            "duration_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "logic": {
+              "enum": [
+                "all",
+                "any"
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "rule-motion-dark",
+      "text": "Turn on the lights when someone enters the room and it's dark",
+      "expect": {
+        "action_device": "light1",
+        "action_state": "ON",
+        "occupancy_condition": {
+          "operator": "=",
+          "value": "true"
+        },
+        "brightness_condition": {
+          "operators": [
+            "<",
+            "<="
+          ],
+          "value_min": 1,
+          "value_max": 400
+        }
+      }
+    }
+  ]
+}
