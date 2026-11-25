@@ -1,0 +1,235 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ------------------------------------------------------------------ tokens
+   Griha is a lamplit room after dark: matte green-charcoal planes, warm lamp
+   amber for anything that is on or actionable, sage green for sensing and
+   healthy state. The light theme is daylight on linen, same roles inverted.
+   ------------------------------------------------------------------ */
+:root {
+  /* dark (default) */
+  --bg: #0d1310;
+  --bg-soft: #101712;
+  --panel: #131b16;
+  --raised: #1a231d;
+  --line: #253129;
+  --line-strong: #35443a;
+  --fg: #ece9e1;
+  --muted: #a8b1a8;
+  --subtle: #7f8b82;
+  --lamp: #f0b36c;
+  --lamp-strong: #f6c88e;
+  --lamp-ink: #21170b;
+  --sage: #93c9b4;
+  --sage-ink: #0f261d;
+  --clay: #e58b77;
+  --straw: #ddca7f;
+  --iris: #b3a6dc;
+  --sky: #8fb5d6;
+  --hairline: rgba(236, 233, 225, 0.04);
+  --shadow: rgba(0, 0, 0, 0.55);
+  --glow: rgba(240, 179, 108, 0.16);
+  --grid: rgba(236, 233, 225, 0.07);
+  --scrim: rgba(6, 10, 8, 0.62);
+  color-scheme: dark;
+}
+
+:root:not(.dark) {
+  --bg: #f1f0e7;
+  --bg-soft: #e9e8dd;
+  --panel: #fbfaf4;
+  --raised: #ffffff;
+  --line: #dcdbd0;
+  --line-strong: #c5c4b6;
+  --fg: #17201a;
+  --muted: #4f5c54;
+  --subtle: #6b776f;
+  --lamp: #a25c1c;
+  --lamp-strong: #8d4d13;
+  --lamp-ink: #fdf7ee;
+  --sage: #2f6b56;
+  --sage-ink: #eaf5ef;
+  --clay: #a8412d;
+  --straw: #7c6a1f;
+  --iris: #5b4fa0;
+  --sky: #35618f;
+  --hairline: rgba(23, 32, 26, 0.04);
+  --shadow: rgba(35, 43, 36, 0.18);
+  --glow: rgba(162, 92, 28, 0.12);
+  --grid: rgba(23, 32, 26, 0.09);
+  --scrim: rgba(24, 28, 24, 0.4);
+  color-scheme: light;
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-feature-settings: "tnum" 1, "ss01" 1;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--lamp);
+  color: var(--lamp-ink);
+}
+
+/* Browser surfaces themed from the palette, not left to defaults. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--lamp);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+input,
+textarea,
+select {
+  caret-color: var(--lamp);
+}
+
+@layer components {
+  .panel {
+    @apply rounded-panel border border-line bg-panel shadow-panel;
+  }
+  .panel-head {
+    @apply flex items-start justify-between gap-3 px-5 pt-4 pb-3;
+  }
+  .panel-title {
+    @apply text-sm font-semibold tracking-[-0.01em] text-fg;
+  }
+  .label {
+    @apply text-2xs font-medium text-subtle;
+  }
+  .num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-lg border border-transparent px-3.5 py-2 text-sm font-semibold transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45;
+  }
+  .btn-primary {
+    @apply btn bg-lamp text-[color:var(--lamp-ink)] hover:bg-lamp-strong;
+  }
+  .btn-quiet {
+    @apply btn border-line bg-transparent text-fg hover:border-line-strong hover:bg-raised;
+  }
+  .btn-ghost {
+    @apply btn text-muted hover:bg-raised hover:text-fg;
+  }
+  .field {
+    @apply w-full rounded-lg border border-line bg-bg-soft px-3 py-2 text-sm text-fg placeholder:text-subtle focus:border-lamp focus:outline-none;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-xs font-medium text-muted;
+  }
+  .icon-btn {
+    @apply inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-transparent text-muted transition-colors duration-150 hover:border-line-strong hover:bg-raised hover:text-fg;
+  }
+  .skeleton {
+    @apply relative overflow-hidden rounded-md bg-raised;
+  }
+  .skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, var(--hairline), transparent);
+    animation: shimmer 1.6s ease-in-out infinite;
+  }
+}
+
+@layer utilities {
+  .glow-lamp {
+    box-shadow: 0 0 0 1px var(--glow), 0 12px 36px -18px var(--glow);
+  }
+  .text-balance {
+    text-wrap: balance;
+  }
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Native dialog shell: the backdrop is part of the design system. */
+dialog.modal {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+dialog.modal::backdrop {
+  background: var(--scrim);
+}
+dialog.modal[open] {
+  animation: fade-in 160ms ease-out both;
+}
+
+select.field {
+  color-scheme: inherit;
+}
+
+/* Room plan: SVG labels are decorative annotations, hidden on very narrow
+   phones where the accessible device list below the plan carries the same
+   information at a readable size. */
+@media (max-width: 639px) {
+  /* The plan is drawn to a wide viewBox; on a phone keep only the device
+     labels, scaled up so they stay legible, and thicken the drawing. */
+  svg .room-detail {
+    display: none;
+  }
+  svg text.room-key {
+    display: block;
+    font-size: 18px;
+  }
+  svg .room-wall {
+    stroke-width: 3.4;
+  }
+}
+
+.room-control {
+  cursor: pointer;
+}
+.room-control:focus {
+  outline: none;
+}
