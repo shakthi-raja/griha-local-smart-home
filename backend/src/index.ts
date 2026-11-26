@@ -1,6 +1,7 @@
 import { config } from "./config";
 import { closeInflux } from "./db/influx";
 import { closeMysql } from "./db/mysql";
+import { prewarmLlm } from "./llm/ollama";
 import { logger } from "./logger";
 import { startMqttClient, stopMqttClient } from "./mqtt/client";
 import { handleMqttMessage } from "./mqtt/ingest";
@@ -38,6 +39,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   logger.info(`API ready: http://${config.API_HOST}:${config.API_PORT}/api/health`);
+
+  // Load the local LLM into RAM in the background (first request is fast).
+  void prewarmLlm();
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {

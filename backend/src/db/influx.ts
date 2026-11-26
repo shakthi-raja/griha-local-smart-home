@@ -182,6 +182,68 @@ export function rangeStart(range: HistoryRange): Date {
   return new Date(Date.now() - ms[range]);
 }
 
+export interface SensorSnapshotAt {
+  temperature?: number;
+  humidity?: number;
+  brightness?: number;
+  occupancy?: boolean;
+  distance_cm?: number;
+}
+
+const round = (value: number, digits = 1): number => {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+};
+
+/**
+ * Mean numeric sensor values and last occupancy value around a timestamp.
+ * Used by the explainability engine to state what the room was like when an
+ * action happened (evidence, not guesses).
+ */
+export async function querySensorSnapshotAround(
+  center: Date,
+  windowSeconds = 120,
+): Promise<SensorSnapshotAt> {
+  const start = new Date(center.getTime() - windowSeconds * 1000).toISOString();
+  const stop = new Date(center.getTime() + windowSeconds * 1000).toISOString();
+  const result: SensorSnapshotAt = {};
+
+  try {
+    const numericRows = await queryApi.collectRows<{ _field?: string; _value?: unknown }>(`
+from(bucket: "${config.INFLUX_BUCKET}")
+  |> range(start: ${start}, stop: ${stop})
+  |> filter(fn: (r) => r._measurement == "${MEASUREMENT}")
+  |> filter(fn: (r) => r._field == "temperature" or r._field == "humidity" or r._field == "brightness" or r._field == "distance_cm")
+  |> mean()
+  |> keep(columns: ["_field", "_value"])
+`);
+    for (const row of numericRows) {
+      const value = typeof row._value === "number" ? row._value : Number(row._value);
+      if (!row._field || !Number.isFinite(value)) continue;
+      if (row._field === "temperature") result.temperature = round(value);
+      else if (row._field === "humidity") result.humidity = round(value);
+      else if (row._field === "brightness") result.brightness = Math.round(value);
+      else if (row._field === "distance_cm") result.distance_cm = round(value);
+    }
+
+    const occupancyRows = await queryApi.collectRows<{ _value?: unknown }>(`
+from(bucket: "${config.INFLUX_BUCKET}")
+  |> range(start: ${start}, stop: ${stop})
+  |> filter(fn: (r) => r._measurement == "${MEASUREMENT}")
+  |> filter(fn: (r) => r._field == "occupancy")
+  |> last()
+  |> keep(columns: ["_value"])
+`);
+    const occupancy = occupancyRows[0]?._value;
+    if (typeof occupancy === "boolean") result.occupancy = occupancy;
+    else if (occupancy === "true" || occupancy === "false") result.occupancy = occupancy === "true";
+  } catch (err) {
+    logger.warn({ err }, "Could not read InfluxDB snapshot for explainability");
+  }
+
+  return result;
+}
+
 /** Health probe via the HTTP /health endpoint (avoids relying on client internals). */
 export async function influxHealth(): Promise<{ ok: boolean; detail?: string }> {
   try {

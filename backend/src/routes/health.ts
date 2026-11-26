@@ -3,6 +3,7 @@ import { VERSION, type HealthDto, type ServiceHealth } from "@smarthome/shared";
 import { config } from "../config";
 import { pingMysql } from "../db/mysql";
 import { influxHealth } from "../db/influx";
+import { llmHealth } from "../llm/ollama";
 import { mqttHealth } from "../mqtt/client";
 
 const startedAt = Date.now();
@@ -18,12 +19,12 @@ async function safe(fn: () => Promise<void>): Promise<ServiceHealth> {
 
 export async function healthRoutes(app: FastifyInstance): Promise<void> {
   app.get("/health", async (): Promise<HealthDto> => {
-    const [mysql, influxdb] = await Promise.all([safe(pingMysql), influxHealth()]);
+    const [mysql, influxdb, llm] = await Promise.all([safe(pingMysql), influxHealth(), llmHealth()]);
     const mqtt = mqttHealth();
 
     const services: HealthDto["services"] = { mysql, influxdb, mqtt };
     if (config.LLM_ENABLED) {
-      services.llm = { ok: false, detail: "local LLM is enabled but health is checked by the assistant route" };
+      services.llm = { ok: llm.ok, detail: llm.detail };
     }
 
     const required = [mysql.ok, influxdb.ok, mqtt.ok];

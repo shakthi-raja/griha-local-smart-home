@@ -24,6 +24,7 @@ export interface HealthDto {
     influxdb: ServiceHealth;
     mqtt: ServiceHealth;
     llm?: ServiceHealth;
+    voice?: ServiceHealth;
   };
   version: string;
 }
@@ -230,6 +231,10 @@ export interface AssistantIntentDto {
   action?: ActionDto | null;
   rule?: AutomationRuleDto | null;
   data?: unknown;
+  /** End-to-end time the backend spent handling the utterance. */
+  latency_ms?: number;
+  /** Whether the local LLM parsed it or the deterministic fallback. */
+  source?: "llm" | "fallback";
 }
 
 export interface ExplainEvidenceDto {
@@ -243,6 +248,9 @@ export interface ExplainResultDto {
   question: string;
   answer: string;
   evidence: ExplainEvidenceDto;
+  /** "llm" when the local model phrased it, "fallback" for the deterministic template. */
+  source?: "llm" | "fallback";
+  latency_ms?: number;
 }
 
 // -------------------------------------------------------------- generic

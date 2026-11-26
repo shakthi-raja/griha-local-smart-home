@@ -48,6 +48,8 @@ const envSchema = z.object({
     .string()
     .default("false")
     .transform((v) => v.toLowerCase() === "true" || v === "1"),
+  /** auto = use the LLM with deterministic fallback; llm = LLM only; fallback = deterministic only */
+  LLM_MODE: z.enum(["auto", "llm", "fallback"]).default("auto"),
   STT_SCRIPT: z.string().default("scripts/stt.sh"),
   TTS_SCRIPT: z.string().default("scripts/tts.sh"),
 });

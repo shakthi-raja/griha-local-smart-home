@@ -71,6 +71,9 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 # ---- Ollama (local LLM) ----
 OLLAMA_PORT=11434
 OLLAMA_MODEL=qwen2.5:3b-instruct
+LLM_ENABLED=true
+# auto = LLM with deterministic fallback, llm = LLM only, fallback = no LLM
+LLM_MODE=auto
 EOF
   chmod 600 .env
 fi

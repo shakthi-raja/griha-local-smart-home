@@ -7,6 +7,8 @@ import { eventRoutes } from "./events";
 import { automationRoutes } from "./automations";
 import { statsRoutes } from "./stats";
 import { systemRoutes } from "./system";
+import { assistantRoutes } from "./assistant";
+import { explainRoutes } from "./explain";
 
 /** All REST routes are mounted under /api by server.ts. */
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
@@ -18,4 +20,6 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await app.register(automationRoutes);
   await app.register(statsRoutes);
   await app.register(systemRoutes);
+  await app.register(assistantRoutes);
+  await app.register(explainRoutes);
 }

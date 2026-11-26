@@ -1,0 +1,235 @@
+import { z } from "zod";
+import { config } from "../config";
+import { INTENT_SYSTEM_PROMPT } from "./prompts";
+import { logger } from "../logger";
+
+/**
+ * Minimal Ollama client (HTTP, no SDK) so the backend keeps zero cloud
+ * dependencies. The model is loaded from the local Docker container.
+ */
+
+export type OllamaFailureKind = "unreachable" | "timeout" | "http" | "bad_json";
+
+export class OllamaError extends Error {
+  public readonly kind: OllamaFailureKind;
+
+  constructor(kind: OllamaFailureKind, message: string) {
+    super(message);
+    this.name = "OllamaError";
+    this.kind = kind;
+  }
+}
+
+export interface OllamaChatResult {
+  content: string;
+  latencyMs: number;
+  evalCount?: number;
+  evalMs?: number;
+}
+
+interface ChatResponse {
+  message?: { content?: string };
+  eval_count?: number;
+  eval_duration?: number;
+  total_duration?: number;
+}
+
+export interface ChatOptions {
+  system: string;
+  user: string;
+  json?: boolean;
+  temperature?: number;
+  numPredict?: number;
+  timeoutMs?: number;
+}
+
+export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult> {
+  const body = {
+    model: config.OLLAMA_MODEL,
+    messages: [
+      { role: "system", content: options.system },
+      { role: "user", content: options.user },
+    ],
+    stream: false,
+    format: options.json === false ? undefined : "json",
+    keep_alive: "30m",
+    options: {
+      temperature: options.temperature ?? 0,
+      num_predict: options.numPredict ?? 384,
+      num_thread: 4,
+      num_ctx: 4096,
+    },
+  };
+
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(`${config.OLLAMA_URL}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const kind: OllamaFailureKind = message.toLowerCase().includes("timeout") ? "timeout" : "unreachable";
+    throw new OllamaError(kind, `Ollama is not reachable at ${config.OLLAMA_URL}: ${message}`);
+  }
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new OllamaError("http", `Ollama HTTP ${response.status}: ${text.slice(0, 300)}`);
+  }
+
+  const data = (await response.json()) as ChatResponse;
+  const content = data.message?.content ?? "";
+  const latencyMs = Date.now() - started;
+  logger.debug(
+    { model: config.OLLAMA_MODEL, latencyMs, evalCount: data.eval_count, evalMs: (data.eval_duration ?? 0) / 1e6 },
+    "LLM call finished",
+  );
+  return {
+    content,
+    latencyMs,
+    evalCount: data.eval_count,
+    evalMs: data.eval_duration ? data.eval_duration / 1e6 : undefined,
+  };
+}
+
+/** Extract the first JSON object from an LLM response (handles code fences). */
+export function extractJson(text: string): unknown | null {
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    /* fall through */
+  }
+  const first = cleaned.indexOf("{");
+  const last = cleaned.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try {
+      return JSON.parse(cleaned.slice(first, last + 1));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Chat with the LLM and validate the JSON response with zod. Retries once
+ * with a repair instruction before giving up.
+ */
+export async function ollamaJson<T>(options: {
+  system: string;
+  user: string;
+  schema: z.ZodType<T>;
+  numPredict?: number;
+  timeoutMs?: number;
+  retries?: number;
+}): Promise<{ data: T; latencyMs: number; raw: string }> {
+  const retries = options.retries ?? 1;
+  let lastProblem = "";
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const user =
+      attempt === 0
+        ? options.user
+        : `${options.user}\n\nYour previous answer was invalid (${lastProblem}). Return ONLY one valid JSON object that matches the schema exactly.`;
+    const result = await ollamaChat({
+      system: options.system,
+      user,
+      json: true,
+      numPredict: options.numPredict,
+      timeoutMs: options.timeoutMs,
+    });
+    const parsed = extractJson(result.content);
+    if (parsed !== null) {
+      const validated = options.schema.safeParse(parsed);
+      if (validated.success) {
+        return { data: validated.data, latencyMs: result.latencyMs, raw: result.content };
+      }
+      lastProblem = validated.error.issues
+        .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+        .join("; ");
+    } else {
+      lastProblem = "response was not valid JSON";
+    }
+    logger.warn({ attempt, problem: lastProblem }, "LLM JSON response rejected");
+  }
+
+  throw new OllamaError("bad_json", `LLM did not return valid JSON: ${lastProblem}`);
+}
+
+interface OllamaHealth {
+  ok: boolean;
+  detail?: string;
+  models?: string[];
+}
+
+let cachedHealth: { at: number; value: OllamaHealth } | null = null;
+
+/** Health check with a 20 s cache so API calls are not slowed down. */
+export async function llmHealth(force = false): Promise<OllamaHealth> {
+  if (!config.LLM_ENABLED) {
+    return { ok: false, detail: "LLM disabled (LLM_ENABLED=false)" };
+  }
+  if (!force && cachedHealth && Date.now() - cachedHealth.at < 20_000) {
+    return cachedHealth.value;
+  }
+  let value: OllamaHealth;
+  try {
+    const response = await fetch(`${config.OLLAMA_URL}/api/tags`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) {
+      value = { ok: false, detail: `HTTP ${response.status} from Ollama` };
+    } else {
+      const data = (await response.json()) as { models?: Array<{ name?: string }> };
+      const models = (data.models ?? []).map((model) => model.name ?? "").filter(Boolean);
+      const hasModel = models.includes(config.OLLAMA_MODEL);
+      value = {
+        ok: hasModel,
+        models,
+        detail: hasModel
+          ? `${config.OLLAMA_MODEL} ready`
+          : `model ${config.OLLAMA_MODEL} not pulled (available: ${models.join(", ") || "none"})`,
+      };
+    }
+  } catch (err) {
+    value = { ok: false, detail: `Ollama unreachable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  cachedHealth = { at: Date.now(), value };
+  return value;
+}
+
+/** Load the model into RAM so the first real request is fast. */
+export async function prewarmLlm(): Promise<void> {
+  if (!config.LLM_ENABLED || config.LLM_MODE === "fallback") return;
+  try {
+    const started = Date.now();
+    await ollamaChat({
+      system: INTENT_SYSTEM_PROMPT,
+      user: "turn on light1",
+      json: true,
+      numPredict: 24,
+      timeoutMs: 180_000,
+    });
+    logger.info(
+      { model: config.OLLAMA_MODEL, tookMs: Date.now() - started },
+      "Local LLM pre-warmed (model loaded, KV cache ready)",
+    );
+    cachedHealth = { at: Date.now(), value: { ok: true, detail: `${config.OLLAMA_MODEL} ready` } };
+  } catch (err) {
+    logger.warn({ err }, "Could not pre-warm the local LLM - fallback parser will be used");
+  }
+}
+
+/** True when the LLM should be attempted at all for this request. */
+export function shouldUseLlm(): boolean {
+  return config.LLM_ENABLED && config.LLM_MODE !== "fallback";
+}
