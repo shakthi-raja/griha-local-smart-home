@@ -26,6 +26,23 @@ export function buildServer() {
 
   void app.register(cors, { origin: true });
 
+  // Raw-body parsers for offline voice: the browser POSTs recorded audio bytes.
+  const audioTypes = [
+    "audio/webm",
+    "audio/ogg",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/flac",
+    "application/octet-stream",
+  ];
+  app.addContentTypeParser(audioTypes, { parseAs: "buffer" }, (_request, body, done) => {
+    done(null, body);
+  });
+
   void app.register(
     async (api) => {
       await registerRoutes(api);

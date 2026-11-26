@@ -9,7 +9,8 @@
     "simulate": "tsx src/tools/simulator.ts",
     "typecheck": "tsc --noEmit",
     "seed:influx": "tsx src/tools/seed-influx.ts",
-    "api:smoke": "tsx src/tools/api-smoke.ts"
+    "api:smoke": "tsx src/tools/api-smoke.ts",
+    "ai:smoke": "tsx src/tools/ai-smoke.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",

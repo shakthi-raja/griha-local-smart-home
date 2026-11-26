@@ -52,6 +52,7 @@ const envSchema = z.object({
   LLM_MODE: z.enum(["auto", "llm", "fallback"]).default("auto"),
   STT_SCRIPT: z.string().default("scripts/stt.sh"),
   TTS_SCRIPT: z.string().default("scripts/tts.sh"),
+  VOICE_TIMEOUT_MS: z.coerce.number().int().default(60_000),
 });
 
 const parsed = envSchema.safeParse(process.env);

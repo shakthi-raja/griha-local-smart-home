@@ -9,7 +9,7 @@ COMPOSE := docker compose
 .DEFAULT_GOAL := help
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
-        db-init db-demo api api-smoke sim sim-idle seed web stt tts
+        db-init db-demo api api-smoke ai-smoke sim sim-idle seed web stt tts
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -61,6 +61,9 @@ api: ## Run the backend API in the foreground (port 8000)
 
 api-smoke: ## End-to-end API + MQTT + automation test (needs 'make api')
 	cd backend && pnpm exec tsx src/tools/api-smoke.ts
+
+ai-smoke: ## AI end-to-end test: LLM intents, explainability, offline voice (needs 'make api')
+	cd backend && pnpm exec tsx src/tools/ai-smoke.ts
 
 sim: ## Run the ESP32 simulator (realistic demo mode)
 	cd backend && pnpm exec tsx src/tools/simulator.ts
