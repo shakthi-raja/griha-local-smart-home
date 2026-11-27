@@ -523,7 +523,7 @@
             "type": "influxdb",
             "uid": "influxdb-smarthome"
           },
-          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"occupancy\")\n  |> map(fn: (r) => ({ r with _value: if r._value then 1.0 else 0.0 }))\n  |> keep(columns: [\"_time\", \"_value\"])",
+          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"occupancy\")\n  |> map(fn: (r) => ({ r with _value: if r._value then \"Occupied\" else \"Empty\" }))\n  |> keep(columns: [\"_time\", \"_value\"])",
           "rawQuery": true
         }
       ],
@@ -533,12 +533,12 @@
             {
               "type": "value",
               "options": {
-                "0": {
+                "Empty": {
                   "text": "Empty",
                   "color": "green",
                   "index": 0
                 },
-                "1": {
+                "Occupied": {
                   "text": "Occupied",
                   "color": "orange",
                   "index": 1
@@ -551,20 +551,7 @@
             "fillOpacity": 85
           },
           "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 1
-              }
-            ]
+            "mode": "palette-classic"
           }
         },
         "overrides": []
@@ -689,7 +676,7 @@
           },
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT DATE_FORMAT(requested_at, '%Y-%m-%d %H:00:00') AS \"time\",\n       COUNT(*) AS \"all commands\",\n       SUM(triggered_by = 'automation') AS \"automation\",\n       SUM(execution_status IN ('ERROR','TIMEOUT')) AS \"failed\"\n  FROM device_actions\n WHERE $__timeFilter(requested_at)\n GROUP BY 1\n ORDER BY 1"
+          "rawSql": "SELECT MIN(CONVERT_TZ(requested_at, '+05:30', '+00:00')) AS \"time\",\n       COUNT(*) AS \"all commands\",\n       SUM(triggered_by = 'automation') AS \"automation\",\n       SUM(execution_status IN ('ERROR','TIMEOUT')) AS \"failed\"\n  FROM device_actions\n WHERE $__timeFilter(requested_at)\n GROUP BY DATE_FORMAT(requested_at, '%Y-%m-%d %H:00:00')\n ORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -750,7 +737,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT occurred_at AS \"Time\", event_type AS \"Type\",\n       description AS \"Description\", source AS \"Source\"\n  FROM events\n ORDER BY occurred_at DESC\n LIMIT 15"
+          "rawSql": "SELECT DATE_FORMAT(occurred_at, '%d %b %H:%i:%s') AS \"Time\",\n       event_type AS \"Type\", description AS \"Description\", source AS \"Source\"\n  FROM events\n ORDER BY occurred_at DESC\n LIMIT 15"
         }
       ],
       "fieldConfig": {
