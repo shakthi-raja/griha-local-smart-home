@@ -1,0 +1,25 @@
+# Grafana datasource provisioning — MySQL for device states / automations / events.
+# $VAR placeholders are substituted from the Grafana container environment
+# (see the grafana service in docker-compose.yml).
+apiVersion: 1
+
+deleteDatasources:
+  - name: MySQL
+    orgId: 1
+
+datasources:
+  - name: MySQL
+    uid: mysql-smarthome
+    type: mysql
+    access: proxy
+    url: mysql:3306
+    database: $MYSQL_DATABASE
+    user: $MYSQL_USER
+    isDefault: false
+    editable: false
+    jsonData:
+      maxOpenConns: 10
+      maxIdleConns: 2
+      connMaxLifetime: 14400
+    secureJsonData:
+      password: $MYSQL_PASSWORD

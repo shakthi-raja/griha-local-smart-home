@@ -130,10 +130,13 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
-      # consumed by grafana/provisioning/datasources/influxdb.yml
+      # consumed by grafana/provisioning/datasources/*.yml
       INFLUX_TOKEN: ${INFLUX_TOKEN:?INFLUX_TOKEN missing from .env - run ./scripts/bootstrap.sh}
       INFLUX_ORG: ${INFLUX_ORG:-smarthome}
       INFLUX_BUCKET: ${INFLUX_BUCKET:-smarthome}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-smarthome}
+      MYSQL_USER: ${MYSQL_USER:-smarthome}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD missing from .env - run ./scripts/bootstrap.sh}
       TZ: ${TZ:-Asia/Kolkata}
     volumes:
       - grafana-data:/var/lib/grafana
