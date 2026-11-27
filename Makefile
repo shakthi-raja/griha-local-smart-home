@@ -9,7 +9,7 @@ COMPOSE := docker compose
 .DEFAULT_GOAL := help
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
-        db-init db-demo api api-smoke ai-smoke sim sim-idle seed web stt tts
+        db-init db-demo api api-smoke ai-smoke sim sim-idle seed web stt tts offline-check
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -76,6 +76,9 @@ seed: ## Fill InfluxDB with 48h of realistic sensor history
 
 web: ## Run the Next.js dashboard (port 3000)
 	cd frontend && pnpm dev
+
+offline-check: ## Audit offline readiness (add WITH_TESTS=1 for smoke suites)
+	./scripts/offline-check.sh $(if $(WITH_TESTS),--with-tests,)
 
 stt: ## Transcribe an audio file: make stt FILE=recording.wav
 	./scripts/stt.sh "$(FILE)"
