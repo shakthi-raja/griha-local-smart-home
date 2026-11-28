@@ -60,7 +60,7 @@ const SOURCE_META: Record<AutomationRuleDto["source"], { label: string; tone: To
 const SENSOR_OPTIONS: Array<{ value: SensorType; label: string }> = [
   { value: "temperature", label: "Temperature" },
   { value: "humidity", label: "Humidity" },
-  { value: "brightness", label: "Brightness" },
+  { value: "brightness", label: "Raw brightness (ADC)" },
   { value: "occupancy", label: "Occupancy" },
 ];
 
@@ -89,7 +89,7 @@ function ruleTargetLabel(rule: AutomationRuleDto): string {
 
 function sensorUnit(sensor: SensorType): string {
   if (sensor === "temperature") return "°C";
-  if (sensor === "brightness") return "lx";
+  if (sensor === "brightness") return "ADC";
   if (sensor === "humidity") return "%";
   return "";
 }

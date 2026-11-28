@@ -3,6 +3,7 @@ import {
   isDeviceState,
   parseTopic,
   type DeviceAck,
+  type DeviceState,
   type DeviceStateMessage,
   type SensorSnapshot,
 } from "@smarthome/shared";
@@ -13,7 +14,7 @@ import { logger } from "../logger";
 import { automationEngine } from "../services/automationEngine";
 import { deviceStore } from "../services/deviceStore";
 import { logEvent } from "../services/eventService";
-import { handleDeviceAck } from "../services/actionService";
+import { handleDeviceAck, sendCommand } from "../services/actionService";
 import { setOverride } from "../services/overrideService";
 import { sensorStore } from "../services/sensorStore";
 
@@ -115,19 +116,80 @@ async function handleMotion(payload: Record<string, unknown>): Promise<void> {
   await automationEngine.evaluate();
 }
 
+/**
+ * Touch panel (external TTP224 on the sensor board).
+ *
+ * Each press toggles the referenced device: the backend reads the current
+ * server-side state and sends the opposite command through the normal command
+ * pipeline (source "manual"), so the action is validated, acked, recorded with
+ * a reason and turned into a manual override exactly like a dashboard command.
+ */
+const lastTouchAt = new Map<string, number>();
+const TOUCH_DEBOUNCE_MS = 700;
+
+function touchTargetState(control: string): DeviceState | null {
+  if (control === "all_lights") {
+    const lights = ["light1", "light2", "light3"] as const;
+    const states = lights.map((light) => deviceStore.get(light)?.state ?? "OFF");
+    return states.every((state) => state === "ON") ? "OFF" : "ON";
+  }
+  if (!isDeviceName(control)) return null;
+  const current = deviceStore.get(control)?.state ?? "OFF";
+  return current === "ON" ? "OFF" : "ON";
+}
+
 async function handleTouch(payload: Record<string, unknown>): Promise<void> {
   const control = asString(payload.control);
   if (!control) return;
   const deviceId = asString(payload.device_id);
+  const pressed = asBoolean(payload.value);
+
   await markBoardSeen(deviceId, true);
   await logEvent({
     type: "touch",
-    description: `Touch input: ${control}`,
+    description: `Touch input: ${control}${pressed === false ? " (release)" : ""}`,
     source: "device",
     boardId: deviceId ?? null,
     deviceKey: isDeviceName(control) ? control : null,
     payload,
   });
+
+  // Only a press toggles a device; a release (value:false) is just logged.
+  if (pressed === false) return;
+
+  const targetState = touchTargetState(control);
+  if (targetState === null) {
+    logger.warn({ control }, "Touch event with unknown control - ignoring");
+    return;
+  }
+
+  const now = Date.now();
+  const last = lastTouchAt.get(control) ?? 0;
+  if (now - last < TOUCH_DEBOUNCE_MS) {
+    logger.debug({ control }, "Touch event de-bounced");
+    return;
+  }
+  lastTouchAt.set(control, now);
+
+  try {
+    const result = await sendCommand({
+      target: control,
+      state: targetState,
+      source: "manual",
+      reasonContext: {
+        requested_via: "touch_panel",
+        touch_control: control,
+        touch_board: deviceId ?? null,
+        note: `Touch input toggled ${control} to ${targetState}`,
+      },
+    });
+    logger.info(
+      { control, targetState, commands: result.outcomes.length },
+      "Touch input translated into a device command",
+    );
+  } catch (err) {
+    logger.warn({ err, control }, "Could not turn touch input into a device command");
+  }
 }
 
 async function handleGesture(payload: Record<string, unknown>): Promise<void> {

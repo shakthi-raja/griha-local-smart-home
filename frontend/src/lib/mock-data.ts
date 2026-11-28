@@ -134,7 +134,7 @@ function buildSeries(from: number, to: number, step: number, sensor: SeriesSenso
 const SENSOR_UNITS: Record<SeriesSensor, string> = {
   temperature: "°C",
   humidity: "%",
-  brightness: "lx",
+  brightness: "ADC",
   occupancy: "",
 };
 
@@ -158,7 +158,7 @@ export function mockLatest(): SensorLatestDto {
     humidity: SENSOR_ANCHORS.humidity,
     brightness: SENSOR_ANCHORS.brightness,
     occupancy: true,
-    distance_cm: 86,
+    distance_cm: null,
     updated_at: new Date(NOW - 11_000).toISOString(),
     stale: false,
     source_device: "esp32_sensor_01",
@@ -253,7 +253,7 @@ const RULE_SEED: AutomationRuleDto[] = [
   {
     rule_id: 2,
     rule_name: "Dim room at night",
-    description: "Keep the desk lamp on when the room is occupied and light drops below 120 lx.",
+    description: "Keep the desk lamp on when the room is occupied and raw brightness drops below 120 ADC.",
     is_active: true,
     priority: 20,
     source: "user",
@@ -368,7 +368,7 @@ const ACTION_SEED: ActionDto[] = [
     requested_at: ago(21 * MIN),
     executed_at: ago(21 * MIN - 9_000),
     error_code: null,
-    reason: "Brightness fell to 118 lx while the room was occupied; the rule needs < 120 lx for 60 s.",
+    reason: "Raw brightness fell to 118 ADC while the room was occupied; the rule needs < 120 ADC for 60 s.",
   }),
   makeAction({
     action_id: 1041,
@@ -481,7 +481,7 @@ const EVENT_SEED: Array<Omit<EventDto, "event_id">> = [
     occurred_at: ago(21 * MIN),
     device_id: "esp32_control_01",
     event_type: "automation",
-    description: "Rule “Dim room at night” fired: brightness 118 lx, room occupied.",
+    description: "Rule “Dim room at night” fired: raw brightness 118 ADC, room occupied.",
     source: "automation",
     payload: { rule_id: 2, action_id: 1042 },
   },
@@ -654,14 +654,14 @@ export function mockEvaluations(ruleId: number): RuleEvaluationDto[] {
       evaluated_at: ago(21 * MIN),
       matched: true,
       outcome: "executed",
-      detail: "Brightness 118 lx < 120 lx for 61 s, occupancy true → command sent.",
+      detail: "Raw brightness 118 < 120 ADC for 61 s, occupancy true → command sent.",
       action_id: 1042,
     },
     {
       evaluated_at: ago(38 * MIN),
       matched: false,
       outcome: "no_change",
-      detail: "Brightness 132 lx — threshold not met.",
+      detail: "Raw brightness 132 ADC — threshold not met.",
       action_id: null,
     },
     {
@@ -777,7 +777,7 @@ function conditionSentence(condition: RuleConditionDto): string {
         ? "the room is occupied"
         : "the room is empty"
       : `${condition.operator} ${condition.value} ${
-          condition.sensor_type === "temperature" ? "°C" : condition.sensor_type === "brightness" ? "lx" : "%"
+          condition.sensor_type === "temperature" ? "°C" : condition.sensor_type === "brightness" ? "ADC" : "%"
         }`;
   if (condition.sensor_type === "occupancy") return value;
   const duration = condition.duration_seconds > 0 ? ` for ${condition.duration_seconds} s` : "";
@@ -947,11 +947,11 @@ export function mockAssistant(text: string): AssistantReply {
     };
   }
 
-  if (/(temperature|humidity|hot|cold|humid|bright|dark|lux|sensor|room|occupied)/.test(lower)) {
+  if (/(temperature|humidity|hot|cold|humid|bright|dark|lux|adc|sensor|room|occupied)/.test(lower)) {
     return {
       intent: "QUERY_SENSOR",
       confidence: 0.9,
-      reply: `Right now the room is ${SENSOR_ANCHORS.temperature.toFixed(1)} °C and ${SENSOR_ANCHORS.humidity}% humidity, with ${SENSOR_ANCHORS.brightness} lx of light. The motion sensor last triggered at 18:42 and marks the room as occupied.`,
+      reply: `Right now the room is ${SENSOR_ANCHORS.temperature.toFixed(1)} °C and ${SENSOR_ANCHORS.humidity}% humidity, with a raw brightness reading of ${SENSOR_ANCHORS.brightness} ADC. The motion sensor last triggered at 18:42 and marks the room as occupied.`,
       data: { sensor: mockLatest() },
     };
   }
@@ -1007,7 +1007,7 @@ export function mockParseRuleText(text: string): RuleDraft {
 
   let sensor: RuleDraft["conditions"][number]["sensor_type"] = "temperature";
   if (/humid|moist/.test(lower)) sensor = "humidity";
-  else if (/bright|lux|dark|light level/.test(lower)) sensor = "brightness";
+  else if (/bright|lux|adc|dark|light level/.test(lower)) sensor = "brightness";
   else if (/motion|occupied|occupancy|presence|someone|room is empty/.test(lower)) sensor = "occupancy";
 
   let device: DeviceName = "light1";
@@ -1041,7 +1041,7 @@ export function mockParseRuleText(text: string): RuleDraft {
   const conditionPhrase =
     sensor === "occupancy"
       ? "the room is occupied"
-      : `${sensor === "temperature" ? "temperature" : sensor === "brightness" ? "brightness" : "humidity"} is ${operator === "<" ? "below" : "above"} ${value}${sensor === "temperature" ? " °C" : sensor === "brightness" ? " lx" : unitFor(sensor)}`;
+      : `${sensor === "temperature" ? "temperature" : sensor === "brightness" ? "brightness" : "humidity"} is ${operator === "<" ? "below" : "above"} ${value}${sensor === "temperature" ? " °C" : sensor === "brightness" ? " ADC" : unitFor(sensor)}`;
   const ruleName = `${deviceLabel} ${stateWord} when ${conditionPhrase}`.replace(/\s+/g, " ");
 
   return {

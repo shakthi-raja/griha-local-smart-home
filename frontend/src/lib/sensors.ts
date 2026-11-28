@@ -38,12 +38,12 @@ export const SENSOR_META: Record<DisplaySensor, SensorMeta> = {
   },
   brightness: {
     key: "brightness",
-    label: "Brightness",
+    label: "Raw Brightness",
     shortLabel: "Light",
-    unit: "lx",
+    unit: "ADC",
     digits: 0,
     tone: "var(--straw)",
-    description: "LDR · facing the window",
+    description: "LDR · raw ADC 0–4095, not calibrated lux",
   },
   occupancy: {
     key: "occupancy",

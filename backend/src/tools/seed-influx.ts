@@ -69,8 +69,6 @@ async function main(): Promise<void> {
     const activeWindow =
       (hour >= 7.5 && hour <= 9.5) || (hour >= 18 && hour <= 23.5) || (hour >= 12 && hour <= 13.5);
     const occupancy = activeWindow ? Math.sin(index / 8) > -0.55 : Math.sin(index / 5) > 0.92;
-    const distance = occupancy ? round1(60 + Math.abs(Math.sin(index / 4)) * 190) : round1(260 + Math.abs(Math.sin(index / 6)) * 90);
-
     const point = new Point(MEASUREMENT)
       .tag("room", config.ROOM)
       .tag("device_id", "esp32_sensor_01")
@@ -78,8 +76,7 @@ async function main(): Promise<void> {
       .floatField("temperature", temperature)
       .floatField("humidity", humidity)
       .floatField("brightness", brightness)
-      .booleanField("occupancy", occupancy)
-      .floatField("distance_cm", distance);
+      .booleanField("occupancy", occupancy);
     points.push(point);
 
     if (points.length >= 500) {

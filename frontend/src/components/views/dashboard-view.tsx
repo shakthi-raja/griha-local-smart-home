@@ -240,12 +240,12 @@ export function DashboardView() {
             sensor="brightness"
             loading={sensorsLoading}
             value={latest?.brightness === null || latest?.brightness === undefined ? null : formatNumber(latest.brightness, 0)}
-            unit="lx"
+            unit="ADC"
             values={brightness?.values}
             minMax={brightness ? { min: brightness.min, max: brightness.max } : null}
             status={latest?.brightness == null ? undefined : latest.brightness < 200 ? "Lamp-lit" : latest.brightness < 450 ? "Daylit" : "Bright"}
             footLeft="LDR · window"
-            footRight={brightness ? `${formatNumber(brightness.min, 0)}–${formatNumber(brightness.max, 0)} lx` : undefined}
+            footRight={brightness ? `${formatNumber(brightness.min, 0)}–${formatNumber(brightness.max, 0)} ADC` : undefined}
           />
           <SensorCard
             sensor="occupancy"

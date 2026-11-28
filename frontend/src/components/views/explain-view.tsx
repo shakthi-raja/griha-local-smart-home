@@ -60,7 +60,7 @@ function conditionObserved(condition: RuleConditionDto, snapshot: Record<string,
   if (value === null) return "not recorded";
   if (condition.sensor_type === "temperature") return `${formatNumber(value)} °C`;
   if (condition.sensor_type === "humidity") return `${formatNumber(value, 0)} %`;
-  if (condition.sensor_type === "brightness") return `${formatNumber(value, 0)} lx`;
+  if (condition.sensor_type === "brightness") return `${formatNumber(value, 0)} ADC`;
   return String(value);
 }
 
@@ -95,7 +95,7 @@ function conditionSentence(condition: RuleConditionDto): string {
   if (condition.sensor_type === "occupancy") {
     return condition.value === "true" ? "room occupied" : "room empty";
   }
-  const unit = condition.sensor_type === "temperature" ? " °C" : condition.sensor_type === "brightness" ? " lx" : " %";
+  const unit = condition.sensor_type === "temperature" ? " °C" : condition.sensor_type === "brightness" ? " ADC" : " %";
   const operator =
     condition.operator === ">" ? "above" : condition.operator === "<" ? "below" : condition.operator;
   return `${condition.sensor_type} ${operator} ${condition.value}${unit}`;
@@ -174,11 +174,9 @@ function buildSteps(result: ExplainResultDto): EvidenceStep[] {
     const temperature = snapshotNumber(sensor_snapshot, "temperature");
     const humidity = snapshotNumber(sensor_snapshot, "humidity");
     const brightness = snapshotNumber(sensor_snapshot, "brightness");
-    const distance = snapshotNumber(sensor_snapshot, "distance_cm");
     if (temperature !== null) parts.push(`${formatNumber(temperature)} °C`);
     if (humidity !== null) parts.push(`${formatNumber(humidity, 0)} % humidity`);
-    if (brightness !== null) parts.push(`${formatNumber(brightness, 0)} lx`);
-    if (distance !== null) parts.push(`${Math.round(distance)} cm away`);
+    if (brightness !== null) parts.push(`${formatNumber(brightness, 0)} ADC raw brightness`);
     if (sensor_snapshot.occupancy === true) parts.push("occupied");
     else if (sensor_snapshot.occupancy === false) parts.push("empty");
     steps.push({

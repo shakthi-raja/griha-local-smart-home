@@ -251,6 +251,43 @@ async function main(): Promise<void> {
       bad(`stats/device-usage: ${JSON.stringify(usage.body)}`);
     }
 
+    // ------------------------------- 6c. touch panel -> device command (TTP224)
+    const touchBaseline = await api<{ items: Array<{ action_id: number }> }>(
+      "/api/actions?device=light3&limit=1",
+    );
+    const touchBaselineId = touchBaseline.body.items?.[0]?.action_id ?? 0;
+    sensorClient.publish(
+      topics.eventsTouch,
+      JSON.stringify({
+        device_id: "esp32_sensor_01",
+        event: "touch",
+        control: "light3",
+        value: true,
+        ts: new Date().toISOString(),
+      }),
+      { qos: 1, retain: false },
+    );
+    let touchAction: { action_id: number; execution_status: string; triggered_by: string } | null = null;
+    for (let attempt = 0; attempt < 14; attempt += 1) {
+      await sleep(400);
+      const actions = await api<{ items: Array<{ action_id: number; execution_status: string; triggered_by: string }> }>(
+        "/api/actions?device=light3&limit=5",
+      );
+      touchAction =
+        actions.body.items?.find(
+          (item) =>
+            item.action_id > touchBaselineId &&
+            item.triggered_by === "manual" &&
+            item.execution_status === "OK",
+        ) ?? null;
+      if (touchAction) break;
+    }
+    if (touchAction) {
+      ok(`touch event turned into command #${touchAction.action_id} (manual) and was acked`);
+    } else {
+      bad("touch event was not translated into an acknowledged device command");
+    }
+
     // -------------------------------------------------- cleanup (lights + fan off)
     await api("/api/devices/all_lights/commands", {
       method: "POST",

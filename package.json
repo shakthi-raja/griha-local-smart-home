@@ -24,6 +24,7 @@
     "sim:idle": "pnpm --filter @smarthome/api exec sh -c 'SIM_MODE=idle tsx src/tools/simulator.ts'",
     "seed:influx": "pnpm --filter @smarthome/api seed:influx",
     "ai:smoke": "pnpm --filter @smarthome/api ai:smoke",
-    "resilience:smoke": "pnpm --filter @smarthome/api resilience:smoke"
+    "resilience:smoke": "pnpm --filter @smarthome/api resilience:smoke",
+    "touch:smoke": "pnpm --filter @smarthome/api touch:smoke"
   }
 }

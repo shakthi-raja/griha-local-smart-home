@@ -38,7 +38,7 @@ type ChartSensor = "temperature" | "humidity" | "brightness";
 const SENSOR_TABS: Array<{ value: ChartSensor; label: string }> = [
   { value: "temperature", label: "Temperature" },
   { value: "humidity", label: "Humidity" },
-  { value: "brightness", label: "Brightness" },
+  { value: "brightness", label: "Raw Brightness" },
 ];
 
 const RANGE_TABS: Array<{ value: HistoryRange; label: string }> = [

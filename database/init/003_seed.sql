@@ -42,9 +42,8 @@ INSERT INTO group_members (group_key, device_key) VALUES
 INSERT INTO sensors (board_id, sensor_type, unit, topic) VALUES
   ('esp32_sensor_01', 'temperature', '°C',   'smarthome/room1/sensors/state'),
   ('esp32_sensor_01', 'humidity',    '%RH',  'smarthome/room1/sensors/state'),
-  ('esp32_sensor_01', 'brightness',  'lux',  'smarthome/room1/sensors/state'),
-  ('esp32_sensor_01', 'occupancy',   'bool', 'smarthome/room1/sensors/state'),
-  ('esp32_sensor_01', 'distance',    'cm',   'smarthome/room1/sensors/state');
+  ('esp32_sensor_01', 'brightness',  'ADC',  'smarthome/room1/sensors/state'),
+  ('esp32_sensor_01', 'occupancy',   'bool', 'smarthome/room1/sensors/state');
 
 -- --------------------------------------------------- automation rules
 INSERT INTO automation_rules
@@ -52,7 +51,7 @@ INSERT INTO automation_rules
    is_active, priority, source, created_by, last_triggered_at, trigger_count)
 VALUES
   (1, 'Auto lighting on motion',
-   'Turn on all lights when motion is detected and the room is dim (brightness below 200 lux).',
+   'Turn on all lights when motion is detected and the room is dim (brightness below 200 ADC).',
    NULL, 'all_lights', 'ON', TRUE, 10, 'default', NULL,
    NOW(3) - INTERVAL 1 DAY, 14),
   (2, 'Lights off when room empty',
@@ -95,9 +94,8 @@ VALUES
    JSON_OBJECT('rule_id', 1, 'rule_name', 'Auto lighting on motion',
                'conditions', JSON_OBJECT('occupancy', TRUE, 'brightness', 42),
                'sensor_snapshot', JSON_OBJECT('temperature', 27.8, 'humidity', 61.0,
-                                              'brightness', 42, 'occupancy', TRUE,
-                                              'distance_cm', 185.0),
-               'explanation', 'PIR detected motion and brightness was 42 lux, below the 200 lux threshold'),
+                                              'brightness', 42, 'occupancy', TRUE),
+               'explanation', 'PIR detected motion and brightness was 42 ADC, below the 200 ADC threshold'),
    NULL,
    TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:05'),
    TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:07'),
@@ -284,15 +282,15 @@ VALUES
 -- A realistic timeline: yesterday evening around the explainability example.
 INSERT INTO events (event_id, occurred_at, received_at, board_id, device_key, event_type, description, source, payload, action_id) VALUES
   (1, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:29:58'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:29:58'),
-   'esp32_sensor_01', NULL, 'sensor', 'Sensor snapshot: 27.6 °C, 60 %RH, 38 lux, no occupancy',
+   'esp32_sensor_01', NULL, 'sensor', 'Sensor snapshot: 27.6 °C, 60 %RH, 38 ADC, no occupancy',
    'device', JSON_OBJECT('temperature', 27.6, 'humidity', 60, 'brightness', 38, 'occupancy', FALSE), NULL),
 
   (2, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:03'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:03'),
    'esp32_sensor_01', NULL, 'motion', 'PIR motion detected', 'device',
-   JSON_OBJECT('value', TRUE, 'distance_cm', 182), NULL),
+   JSON_OBJECT('value', TRUE), NULL),
 
   (3, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:05'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:05'),
-   'esp32_sensor_01', NULL, 'sensor', 'Brightness reading: 42 lux (below 200 lux threshold)',
+   'esp32_sensor_01', NULL, 'sensor', 'Brightness reading: 42 ADC (below 200 ADC threshold)',
    'device', JSON_OBJECT('brightness', 42, 'occupancy', TRUE), NULL),
 
   (4, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:05'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:05'),
@@ -322,7 +320,7 @@ INSERT INTO events (event_id, occurred_at, received_at, board_id, device_key, ev
    NULL, 'light3', 'ack', 'Light 3 acknowledged ON', 'backend', JSON_OBJECT('status', 'OK'), 3),
 
   (11, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:35:00'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:35:00'),
-   'esp32_sensor_01', NULL, 'sensor', 'Sensor snapshot: 27.9 °C, 61 %RH, 45 lux, occupancy',
+   'esp32_sensor_01', NULL, 'sensor', 'Sensor snapshot: 27.9 °C, 61 %RH, 45 ADC, occupancy',
    'device', JSON_OBJECT('temperature', 27.9, 'humidity', 61, 'brightness', 45, 'occupancy', TRUE), NULL),
 
   (12, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '23:10:00'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '23:10:00'),
@@ -344,7 +342,7 @@ INSERT INTO events (event_id, occurred_at, received_at, board_id, device_key, ev
    JSON_OBJECT('value', TRUE), NULL),
 
   (17, TIMESTAMP(CURDATE() - INTERVAL 2 DAY, '19:12:00'), TIMESTAMP(CURDATE() - INTERVAL 2 DAY, '19:12:00'),
-   NULL, 'light1', 'automation', 'Rule "Auto lighting on motion" matched (motion + 15 lux)',
+   NULL, 'light1', 'automation', 'Rule "Auto lighting on motion" matched (motion + 15 ADC)',
    'automation', JSON_OBJECT('rule_id', 1), 7),
 
   (18, TIMESTAMP(CURDATE() - INTERVAL 2 DAY, '21:00:00'), TIMESTAMP(CURDATE() - INTERVAL 2 DAY, '21:00:00'),
@@ -372,14 +370,14 @@ INSERT INTO events (event_id, occurred_at, received_at, board_id, device_key, ev
    JSON_OBJECT('online', TRUE, 'fw_version', '1.0.0'), NULL),
 
   (24, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:32:00'), TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:32:00'),
-   NULL, 'light2', 'automation', 'Rule "Evening desk lamp" matched (motion + 55 lux)',
+   NULL, 'light2', 'automation', 'Rule "Evening desk lamp" matched (motion + 55 ADC)',
    'automation', JSON_OBJECT('rule_id', 5), 21);
 
 -- ---------------------------------------------------- rule evaluations
 INSERT INTO rule_evaluations
   (evaluation_id, rule_id, evaluated_at, matched, outcome, sensor_snapshot, detail, action_id) VALUES
   (1, 1, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:30:05'), TRUE, 'executed',
-   JSON_OBJECT('temperature', 27.8, 'humidity', 61, 'brightness', 42, 'occupancy', TRUE, 'distance_cm', 185),
+   JSON_OBJECT('temperature', 27.8, 'humidity', 61, 'brightness', 42, 'occupancy', TRUE),
    'Motion + brightness 42 < 200 -> all lights ON', 1),
   (2, 5, TIMESTAMP(CURDATE() - INTERVAL 1 DAY, '20:32:00'), TRUE, 'executed',
    JSON_OBJECT('brightness', 55, 'occupancy', TRUE),

@@ -41,7 +41,7 @@ interface SensorMeta {
 const SENSOR_META: Record<SensorName, SensorMeta> = {
   temperature: { field: "temperature", unit: "°C" },
   humidity: { field: "humidity", unit: "%RH" },
-  brightness: { field: "brightness", unit: "lux" },
+  brightness: { field: "brightness", unit: "ADC" },
   occupancy: { field: "occupancy", unit: "bool" },
   distance: { field: "distance_cm", unit: "cm" },
 };

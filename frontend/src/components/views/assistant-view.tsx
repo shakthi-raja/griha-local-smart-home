@@ -499,7 +499,7 @@ export function AssistantView() {
                       Humidity <span className="num ml-1 text-fg">{context?.humidity != null ? `${Math.round(context.humidity)} %` : "—"}</span>
                     </span>
                     <span className="text-subtle">
-                      Brightness <span className="num ml-1 text-fg">{context?.brightness != null ? `${Math.round(context.brightness)} lx` : "—"}</span>
+                      Raw brightness <span className="num ml-1 text-fg">{context?.brightness != null ? `${Math.round(context.brightness)} ADC` : "—"}</span>
                     </span>
                     <span className="text-subtle">
                       Room <span className="ml-1 text-fg">{context?.occupancy ? "occupied" : "empty"}</span>
