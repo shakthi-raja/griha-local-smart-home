@@ -160,18 +160,6 @@ export async function sendCommand(options: SendCommandOptions): Promise<{
     });
   }
 
-  // A manual action from the UI/assistant becomes a manual override so the
-  // automation engine does not immediately undo it.
-  if (options.source === "manual" && sentTo.length > 0) {
-    await setOverride(sentTo, options.state, "manual_ui");
-    await logEvent({
-      type: "override",
-      description: `Manual override: ${sentTo.join(", ")} ${options.state} for ${config.OVERRIDE_MINUTES} min`,
-      source: "manual",
-      payload: { devices: sentTo, state: options.state, minutes: config.OVERRIDE_MINUTES },
-    });
-  }
-
   return { targets, outcomes };
 }
 
@@ -229,6 +217,21 @@ export async function handleDeviceAck(ack: DeviceAck): Promise<void> {
     const device = action.device_key;
     if (isDeviceName(device)) {
       deviceStore.applyState(device, resultingState, { online: true, lastSeenAt: new Date() });
+
+      // A user-initiated change (dashboard or voice) becomes a manual override
+      // only once the device has actually acknowledged it, so failed commands
+      // never mute automation.
+      if (action.triggered_by === "manual" || action.triggered_by === "llm") {
+        const reason = action.triggered_by === "llm" ? "llm_command" : "manual_ui";
+        await setOverride([device], resultingState, reason);
+        await logEvent({
+          type: "override",
+          description: `Manual override: ${device} ${resultingState} for ${config.OVERRIDE_MINUTES} min (${reason})`,
+          source: action.triggered_by === "llm" ? "llm" : "manual",
+          deviceKey: device,
+          payload: { state: resultingState, minutes: config.OVERRIDE_MINUTES, action_id: action.action_id },
+        });
+      }
     }
   }
   logger.info(

@@ -37,6 +37,9 @@ const envSchema = z.object({
 
   SENSOR_STALE_SECONDS: z.coerce.number().int().default(300),
   COMMAND_TIMEOUT_SECONDS: z.coerce.number().int().default(3),
+  /** A board with no heartbeat for this long is marked offline (catches LWT misses). */
+  BOARD_STALE_SECONDS: z.coerce.number().int().default(75),
+  BOARD_SWEEP_INTERVAL_MS: z.coerce.number().int().default(15_000),
   RULE_RELOAD_INTERVAL_MS: z.coerce.number().int().default(5000),
   RULE_TICK_INTERVAL_MS: z.coerce.number().int().default(5000),
   ACTION_SWEEP_INTERVAL_MS: z.coerce.number().int().default(3000),

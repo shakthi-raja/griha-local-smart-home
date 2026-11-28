@@ -7,6 +7,7 @@ import { startMqttClient, stopMqttClient } from "./mqtt/client";
 import { handleMqttMessage } from "./mqtt/ingest";
 import { buildServer } from "./server";
 import { sweepTimedOutActions } from "./services/actionService";
+import { sweepStaleBoards } from "./services/boardService";
 import { automationEngine } from "./services/automationEngine";
 import { deviceStore } from "./services/deviceStore";
 
@@ -31,6 +32,11 @@ async function main(): Promise<void> {
     void sweepTimedOutActions();
   }, config.ACTION_SWEEP_INTERVAL_MS);
 
+  // Heartbeat watchdog: catches missed LWTs / silently wedged boards.
+  const boardSweeper = setInterval(() => {
+    void sweepStaleBoards(config.BOARD_STALE_SECONDS);
+  }, config.BOARD_SWEEP_INTERVAL_MS);
+
   const app = buildServer();
   try {
     await app.listen({ host: config.API_HOST, port: config.API_PORT });
@@ -49,6 +55,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info({ signal }, "Shutting down");
     clearInterval(sweeper);
+    clearInterval(boardSweeper);
     automationEngine.stop();
     try {
       await app.close();
