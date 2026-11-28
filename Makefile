@@ -9,8 +9,8 @@ COMPOSE := docker compose
 .DEFAULT_GOAL := help
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
-        db-init db-demo api api-smoke ai-smoke resilience-smoke sim sim-idle seed web \
-        stt tts offline-check
+        db-init db-demo api api-smoke ai-smoke resilience-smoke sim sim-idle \
+        sim-control sim-sensor seed web stt tts offline-check
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -74,6 +74,12 @@ sim: ## Run the ESP32 simulator (realistic demo mode)
 
 sim-idle: ## Run the ESP32 simulator in deterministic mode
 	cd backend && SIM_MODE=idle pnpm exec tsx src/tools/simulator.ts
+
+sim-control: ## Simulate ONLY the lights/fan board (use with the real sensor board)
+	cd backend && SIM_ROLE=control pnpm exec tsx src/tools/simulator.ts
+
+sim-sensor: ## Simulate ONLY the sensor board (use with the real control board)
+	cd backend && SIM_ROLE=sensor pnpm exec tsx src/tools/simulator.ts
 
 seed: ## Fill InfluxDB with 48h of realistic sensor history
 	cd backend && pnpm exec tsx src/tools/seed-influx.ts

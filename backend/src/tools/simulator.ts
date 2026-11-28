@@ -9,9 +9,15 @@
  *                       publishes retained device state, touch events
  *
  * Usage:
- *   pnpm --filter @smarthome/api simulate            # realistic demo mode
+ *   pnpm --filter @smarthome/api simulate            # realistic demo mode (both boards)
  *   SIM_MODE=idle pnpm --filter @smarthome/api simulate   # deterministic (tests)
  *   SIM_TOUCH=1 ...                                  # random touch overrides
+ *   SIM_ROLE=control ...                             # only simulate the lights/fan board
+ *   SIM_ROLE=sensor ...                              # only simulate the sensor board
+ *
+ * SIM_ROLE is useful while only one real ESP32 is connected: e.g. with the real
+ * sensor board publishing you can run `SIM_ROLE=control make sim` so lights/fan
+ * still work, and vice versa.
  */
 import { randomUUID } from "node:crypto";
 import mqtt, { type MqttClient } from "mqtt";
@@ -35,6 +41,10 @@ const intervalMs = Number(process.env.SIM_INTERVAL_MS ?? 2000);
 const mode = process.env.SIM_MODE ?? "realistic";
 const idle = mode === "idle";
 const touchEnabled = process.env.SIM_TOUCH === "1";
+const roleRaw = (process.env.SIM_ROLE ?? "both").toLowerCase();
+const role = roleRaw === "sensor" || roleRaw === "control" ? roleRaw : "both";
+const enableSensor = role === "sensor" || role === "both";
+const enableControl = role === "control" || role === "both";
 
 const sensorUser = process.env.MQTT_SENSOR_USER ?? "esp32_sensor_01";
 const sensorPassword = process.env.MQTT_SENSOR_PASSWORD;
@@ -193,110 +203,130 @@ function connectClient(
 }
 
 // ---------------------------------------------------------------- startup
-const sensorClient = connectClient(sensorUser, sensorPassword, SENSOR_DEVICE_ID, "sim-sensor-1.0.0");
-const controlClient = connectClient(controlUser, controlPassword, CONTROL_DEVICE_ID, "sim-control-1.0.0");
+const sensorClient = enableSensor
+  ? connectClient(sensorUser, sensorPassword, SENSOR_DEVICE_ID, "sim-sensor-1.0.0")
+  : null;
+const controlClient = enableControl
+  ? connectClient(controlUser, controlPassword, CONTROL_DEVICE_ID, "sim-control-1.0.0")
+  : null;
 
-controlClient.on("connect", () => {
-  controlClient.subscribe(topics.deviceSet("+"), { qos: 1 });
-  for (const device of DEVICE_NAMES) publishDeviceState(controlClient, device, undefined, true);
+if (controlClient) {
+  const control = controlClient;
+  control.on("connect", () => {
+    control.subscribe(topics.deviceSet("+"), { qos: 1 });
+    for (const device of DEVICE_NAMES) publishDeviceState(control, device, undefined, true);
 
-  controlClient.on("message", (topic, raw) => {
-    const parsed = parseTopic(topic, config.ROOM);
-    if (parsed.kind !== "deviceSet") return;
-    let command: DeviceCommand;
-    try {
-      command = JSON.parse(raw.toString()) as DeviceCommand;
-    } catch {
-      log("invalid command JSON", raw.toString());
-      return;
-    }
-    const { command_id: commandId, device, state } = command;
-    if (!isDeviceName(device) || !isDeviceState(state)) {
-      log("invalid command", command);
-      return;
-    }
-    // Simulate relay switching latency.
-    setTimeout(() => {
-      deviceStates[device] = state;
-      publishDeviceState(controlClient, device, commandId);
-      const ack: DeviceAck = {
-        command_id: commandId,
-        device,
-        status: "OK",
-        state,
-        error: null,
-        ts: new Date().toISOString(),
-      };
-      controlClient.publish(topics.deviceAck(device), JSON.stringify(ack), { qos: 1, retain: false });
-      log(`acked ${device} -> ${state}`);
-    }, 60 + Math.floor(Math.random() * 80));
+    control.on("message", (topic, raw) => {
+      const parsed = parseTopic(topic, config.ROOM);
+      if (parsed.kind !== "deviceSet") return;
+      let command: DeviceCommand;
+      try {
+        command = JSON.parse(raw.toString()) as DeviceCommand;
+      } catch {
+        log("invalid command JSON", raw.toString());
+        return;
+      }
+      const { command_id: commandId, device, state } = command;
+      if (!isDeviceName(device) || !isDeviceState(state)) {
+        log("invalid command", command);
+        return;
+      }
+      // Simulate relay switching latency.
+      setTimeout(() => {
+        deviceStates[device] = state;
+        publishDeviceState(control, device, commandId);
+        const ack: DeviceAck = {
+          command_id: commandId,
+          device,
+          status: "OK",
+          state,
+          error: null,
+          ts: new Date().toISOString(),
+        };
+        control.publish(topics.deviceAck(device), JSON.stringify(ack), { qos: 1, retain: false });
+        log(`acked ${device} -> ${state}`);
+      }, 60 + Math.floor(Math.random() * 80));
+    });
   });
-});
+}
 
-sensorClient.on("connect", () => {
-  publishSensorSnapshot(sensorClient);
-});
+if (sensorClient) {
+  const sensor = sensorClient;
+  sensor.on("connect", () => {
+    publishSensorSnapshot(sensor);
+  });
+}
 
 // -------------------------------------------------------------- loops
-const sensorLoop = setInterval(() => {
-  const wasOccupancy = sensorState.occupancy;
-  stepSensors();
-  if (sensorState.occupancy !== wasOccupancy) {
-    publishMotion(sensorClient, sensorState.occupancy);
-  }
-  publishSensorSnapshot(sensorClient);
-}, intervalMs);
+const sensorLoop =
+  sensorClient !== null
+    ? setInterval(() => {
+        const sensor = sensorClient;
+        if (!sensor) return;
+        const wasOccupancy = sensorState.occupancy;
+        stepSensors();
+        if (sensorState.occupancy !== wasOccupancy) {
+          publishMotion(sensor, sensorState.occupancy);
+        }
+        publishSensorSnapshot(sensor);
+      }, intervalMs)
+    : null;
 
 const heartbeatLoop = setInterval(() => {
   const uptime = Math.round((Date.now() - startedAt) / 1000);
   const base = { uptime_s: uptime, wifi_rssi: -58, free_heap: 81234, ts: new Date().toISOString() };
-  sensorClient.publish(
+  sensorClient?.publish(
     topics.heartbeat,
     JSON.stringify({ device_id: SENSOR_DEVICE_ID, fw: "sim-sensor-1.0.0", ...base }),
     { qos: 0, retain: false },
   );
-  controlClient.publish(
+  controlClient?.publish(
     topics.heartbeat,
     JSON.stringify({ device_id: CONTROL_DEVICE_ID, fw: "sim-control-1.0.0", ...base }),
     { qos: 0, retain: false },
   );
 }, 30_000);
 
-const touchLoop = touchEnabled
-  ? setInterval(() => {
-      const device = DEVICE_NAMES[Math.floor(Math.random() * DEVICE_NAMES.length)];
-      if (!device) return;
-      deviceStates[device] = deviceStates[device] === "ON" ? "OFF" : "ON";
-      controlClient.publish(
-        topics.eventsTouch,
-        JSON.stringify({
-          device_id: CONTROL_DEVICE_ID,
-          event: "touch",
-          control: device,
-          value: true,
-          ts: new Date().toISOString(),
-        }),
-        { qos: 1, retain: false },
-      );
-      publishDeviceState(controlClient, device);
-      log(`touch toggled ${device} -> ${deviceStates[device]}`);
-    }, 90_000)
-  : null;
+const touchLoop =
+  touchEnabled && controlClient
+    ? setInterval(() => {
+        const control = controlClient;
+        if (!control) return;
+        const device = DEVICE_NAMES[Math.floor(Math.random() * DEVICE_NAMES.length)];
+        if (!device) return;
+        deviceStates[device] = deviceStates[device] === "ON" ? "OFF" : "ON";
+        control.publish(
+          topics.eventsTouch,
+          JSON.stringify({
+            device_id: CONTROL_DEVICE_ID,
+            event: "touch",
+            control: device,
+            value: true,
+            ts: new Date().toISOString(),
+          }),
+          { qos: 1, retain: false },
+        );
+        publishDeviceState(control, device);
+        log(`touch toggled ${device} -> ${deviceStates[device]}`);
+      }, 90_000)
+    : null;
 
-log(`simulator started (mode=${mode}, interval=${intervalMs}ms, touch=${touchEnabled})`);
+log(
+  `simulator started (role=${role}, mode=${mode}, interval=${intervalMs}ms, touch=${touchEnabled})`,
+);
 
 // ------------------------------------------------------------- shutdown
 let stopping = false;
 const shutdown = (): void => {
   if (stopping) return;
   stopping = true;
-  clearInterval(sensorLoop);
+  if (sensorLoop) clearInterval(sensorLoop);
   clearInterval(heartbeatLoop);
   if (touchLoop) clearInterval(touchLoop);
-  for (const [client, id] of [
-    [sensorClient, SENSOR_DEVICE_ID],
-    [controlClient, CONTROL_DEVICE_ID],
-  ] as const) {
+  const activeClients: Array<[MqttClient, string]> = [];
+  if (sensorClient) activeClients.push([sensorClient, SENSOR_DEVICE_ID]);
+  if (controlClient) activeClients.push([controlClient, CONTROL_DEVICE_ID]);
+  for (const [client, id] of activeClients) {
     client.publish(
       topics.deviceStatus(id),
       JSON.stringify({ device_id: id, online: false, reason: "shutdown", ts: new Date().toISOString() }),
