@@ -1,16 +1,16 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
-import type { ActionDto, ExplainResultDto, RuleConditionDto } from "@smarthome/shared";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { ActionDto, EventDto, ExplainResultDto, RuleConditionDto } from "@smarthome/shared";
 import {
   Activity,
   ArrowRight,
   Check,
   Footprints,
   Gauge,
-  Lightbulb,
   ListChecks,
   Search,
+  Sparkles,
   Timer,
   Workflow,
   Zap,
@@ -109,43 +109,90 @@ function latencyText(action: ActionDto): string {
   return `acknowledged in ${(delta / 1_000).toFixed(1)} s`;
 }
 
+/** "420 ms" / "22.5 s" for the local-inference latency badge. */
+function formatLatency(ms: number | undefined): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return null;
+  return ms < 1_000 ? `${Math.round(ms)} ms` : `${(ms / 1_000).toFixed(1)} s`;
+}
+
+function eventIcon(type: EventDto["event_type"]): IconComponent {
+  switch (type) {
+    case "motion":
+      return Footprints;
+    case "automation":
+      return Workflow;
+    case "command":
+      return Zap;
+    case "ack":
+      return Check;
+    default:
+      return Activity;
+  }
+}
+
+function eventTone(type: EventDto["event_type"]): Tone {
+  switch (type) {
+    case "automation":
+    case "ack":
+      return "sage";
+    case "motion":
+      return "iris";
+    case "command":
+      return "lamp";
+    case "override":
+    case "system":
+      return "straw";
+    default:
+      return "neutral";
+  }
+}
+
 function buildSteps(result: ExplainResultDto): EvidenceStep[] {
   const { action, rule, events, sensor_snapshot } = result.evidence;
   const steps: EvidenceStep[] = [];
 
+  // 1. The recorded event log entries the backend pulled for this decision.
   for (const event of events) {
     steps.push({
       id: `event-${event.event_id}`,
       time: event.occurred_at,
-      icon: event.event_type === "motion" ? Footprints : event.event_type === "automation" ? Workflow : Activity,
+      icon: eventIcon(event.event_type),
       title: event.description,
-      detail: `Event log · ${event.event_type.replace("_", " ")}`,
-      tone: event.event_type === "automation" ? "sage" : event.event_type === "motion" ? "iris" : "neutral",
+      detail: `Event log · ${event.event_type.replace(/_/g, " ")}`,
+      tone: eventTone(event.event_type),
     });
   }
 
+  // 2. The sensor snapshot stored with the action (InfluxDB). Live evidence may
+  //    omit `recorded_at`, so fall back to the action timestamp.
   if (sensor_snapshot) {
-    const recordedAt = typeof sensor_snapshot.recorded_at === "string" ? sensor_snapshot.recorded_at : null;
-    if (recordedAt) {
-      const parts: string[] = [];
-      const temperature = snapshotNumber(sensor_snapshot, "temperature");
-      const humidity = snapshotNumber(sensor_snapshot, "humidity");
-      const brightness = snapshotNumber(sensor_snapshot, "brightness");
-      if (temperature !== null) parts.push(`${formatNumber(temperature)} °C`);
-      if (humidity !== null) parts.push(`${formatNumber(humidity, 0)} % humidity`);
-      if (brightness !== null) parts.push(`${formatNumber(brightness, 0)} lx`);
-      if (sensor_snapshot.occupancy === true) parts.push("occupied");
-      steps.push({
-        id: "snapshot",
-        time: recordedAt,
-        icon: Gauge,
-        title: "Sensor snapshot at decision time",
-        detail: parts.join(" · "),
-        tone: "straw",
-      });
-    }
+    const recordedAt =
+      typeof sensor_snapshot.recorded_at === "string"
+        ? sensor_snapshot.recorded_at
+        : (action?.requested_at ?? new Date().toISOString());
+    const parts: string[] = [];
+    const temperature = snapshotNumber(sensor_snapshot, "temperature");
+    const humidity = snapshotNumber(sensor_snapshot, "humidity");
+    const brightness = snapshotNumber(sensor_snapshot, "brightness");
+    const distance = snapshotNumber(sensor_snapshot, "distance_cm");
+    if (temperature !== null) parts.push(`${formatNumber(temperature)} °C`);
+    if (humidity !== null) parts.push(`${formatNumber(humidity, 0)} % humidity`);
+    if (brightness !== null) parts.push(`${formatNumber(brightness, 0)} lx`);
+    if (distance !== null) parts.push(`${Math.round(distance)} cm away`);
+    if (sensor_snapshot.occupancy === true) parts.push("occupied");
+    else if (sensor_snapshot.occupancy === false) parts.push("empty");
+    steps.push({
+      id: "snapshot",
+      time: recordedAt,
+      icon: Gauge,
+      title: "Sensor snapshot stored with the decision",
+      detail: parts.length > 0 ? parts.join(" · ") : "No numeric readings were stored with this action.",
+      tone: "straw",
+    });
   }
 
+  // 3. The rule that matched and the command/acknowledgement pair. Skip the
+  //    synthetic command/ack steps when the event log already carries them.
   if (action) {
     if (rule) {
       steps.push({
@@ -157,22 +204,26 @@ function buildSteps(result: ExplainResultDto): EvidenceStep[] {
         tone: "sage",
       });
     }
-    steps.push({
-      id: "command",
-      time: action.requested_at,
-      icon: Zap,
-      title: `Command sent to ${DEVICE_LABELS[action.device as keyof typeof DEVICE_LABELS] ?? action.device}`,
-      detail: `${action.triggered_by} · SET ${action.new_state}`,
-      tone: "lamp",
-    });
-    steps.push({
-      id: "ack",
-      time: action.executed_at ?? action.requested_at,
-      icon: action.execution_status === "OK" ? Check : Timer,
-      title: action.execution_status === "OK" ? "Control board acknowledged" : `Command ${action.execution_status.toLowerCase()}`,
-      detail: action.execution_status === "OK" ? latencyText(action) : (action.error_code ?? "no acknowledgement"),
-      tone: action.execution_status === "OK" ? "sage" : "clay",
-    });
+    if (!events.some((event) => event.event_type === "command")) {
+      steps.push({
+        id: "command",
+        time: action.requested_at,
+        icon: Zap,
+        title: `Command sent to ${DEVICE_LABELS[action.device as keyof typeof DEVICE_LABELS] ?? action.device}`,
+        detail: `${action.triggered_by} · SET ${action.new_state}`,
+        tone: "lamp",
+      });
+    }
+    if (!events.some((event) => event.event_type === "ack")) {
+      steps.push({
+        id: "ack",
+        time: action.executed_at ?? action.requested_at,
+        icon: action.execution_status === "OK" ? Check : Timer,
+        title: action.execution_status === "OK" ? "Control board acknowledged" : `Command ${action.execution_status.toLowerCase()}`,
+        detail: action.execution_status === "OK" ? latencyText(action) : (action.error_code ?? "no acknowledgement"),
+        tone: action.execution_status === "OK" ? "sage" : "clay",
+      });
+    }
   }
 
   return steps.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
@@ -186,14 +237,27 @@ export function ExplainView() {
   const [question, setQuestion] = useState("");
   const [askedQuestion, setAskedQuestion] = useState<string | null>(null);
 
-  const queryKey = selectedId ? `action-${selectedId}` : askedQuestion ? `question-${askedQuestion}` : "latest";
+  const actions = actionsQuery.data ?? [];
+
+  // Open on the most recent recorded action so the page shows live evidence
+  // immediately (the backend needs a question or an action_id — never `{}`).
+  useEffect(() => {
+    if (selectedId !== null || askedQuestion !== null) return;
+    const latest = actions[0];
+    if (latest) setSelectedId(latest.action_id);
+  }, [actions, askedQuestion, selectedId]);
+
+  const explaining = selectedId !== null || askedQuestion !== null;
+  const queryKey = selectedId !== null ? `action-${selectedId}` : askedQuestion !== null ? `question-${askedQuestion}` : "idle";
   const explanation = useApiData(
     `explain-${queryKey}`,
-    () => api.explain(selectedId ? { action_id: selectedId } : askedQuestion ? { question: askedQuestion } : {}),
-    { enabled: selectedId !== null || askedQuestion !== null || queryKey === "latest" },
+    () =>
+      api.explain(
+        selectedId !== null ? { action_id: selectedId } : askedQuestion !== null ? { question: askedQuestion } : {},
+      ),
+    { enabled: explaining },
   );
 
-  const actions = actionsQuery.data ?? [];
   const result = explanation.data;
 
   const steps = useMemo(() => (result ? buildSteps(result) : []), [result]);
@@ -201,22 +265,50 @@ export function ExplainView() {
   const action = result?.evidence.action ?? null;
   const snapshot = result?.evidence.sensor_snapshot ?? null;
 
+  // Small provenance badge: who phrased the answer, how much evidence it read,
+  // and how long the local model took. Nothing here is inferred client-side.
+  const evidenceCount = result?.evidence.events.length ?? 0;
+  const serverLatency = formatLatency(result?.latency_ms);
+  const sourceLabel =
+    explanation.source === "mock"
+      ? "demo evidence"
+      : result?.source === "llm"
+        ? "local LLM"
+        : result?.source === "fallback"
+          ? "deterministic template"
+          : "grounded answer";
+  const provenance = `${sourceLabel} · grounded in ${evidenceCount} recorded event${evidenceCount === 1 ? "" : "s"}`;
+  const actionLabel = action ? (DEVICE_LABELS[action.device as keyof typeof DEVICE_LABELS] ?? action.device) : null;
+  const heading =
+    askedQuestion ??
+    (action && actionLabel
+      ? `Why did the ${actionLabel.toLowerCase()} turn ${action.new_state.toLowerCase()}?`
+      : (result?.question ?? "Why did this happen?"));
+
   const ask = useCallback(
     (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed) return;
+      if (!trimmed || explanation.loading) return;
       setSelectedId(null);
       setAskedQuestion(trimmed);
       setQuestion(trimmed);
     },
-    [],
+    [explanation.loading],
   );
 
-  const selectAction = useCallback((id: number) => {
-    setSelectedId(id);
-    setAskedQuestion(null);
-    setQuestion("");
-  }, []);
+  const selectAction = useCallback(
+    (id: number) => {
+      if (explanation.loading) return;
+      if (selectedId === id) {
+        explanation.refresh();
+        return;
+      }
+      setSelectedId(id);
+      setAskedQuestion(null);
+      setQuestion("");
+    },
+    [explanation.loading, explanation.refresh, selectedId],
+  );
 
   return (
     <div className="animate-fade-up">
@@ -247,7 +339,7 @@ export function ExplainView() {
                   onChange={(event) => setQuestion(event.target.value)}
                   placeholder="Why did the desk lamp turn on?"
                 />
-                <button type="submit" className="btn-primary shrink-0 px-3" disabled={!question.trim()}>
+                <button type="submit" className="btn-primary shrink-0 px-3" disabled={!question.trim() || explanation.loading}>
                   <Search className="h-4 w-4" strokeWidth={2} aria-hidden />
                   <span className="sr-only sm:not-sr-only">Ask</span>
                 </button>
@@ -259,8 +351,9 @@ export function ExplainView() {
                   key={preset}
                   type="button"
                   onClick={() => ask(preset)}
+                  disabled={explanation.loading}
                   className={cn(
-                    "max-w-full truncate rounded-full border px-3 py-1.5 text-2xs transition-colors",
+                    "max-w-full truncate rounded-full border px-3 py-1.5 text-2xs transition-colors disabled:opacity-45",
                     askedQuestion === preset
                       ? "border-[color:var(--lamp)] text-[color:var(--lamp)]"
                       : "border-line text-muted hover:border-[color:var(--line-strong)] hover:text-fg",
@@ -286,6 +379,9 @@ export function ExplainView() {
               </div>
             ) : (
               <ul className="space-y-1 px-3 pb-4">
+                {actions.length === 0 ? (
+                  <li className="px-3 py-4 text-center text-2xs text-subtle">No recorded actions yet.</li>
+                ) : null}
                 {actions.map((item) => {
                   const active = selectedId === item.action_id;
                   return (
@@ -294,8 +390,10 @@ export function ExplainView() {
                         type="button"
                         onClick={() => selectAction(item.action_id)}
                         aria-pressed={active}
+                        disabled={explanation.loading}
+                        title={explanation.loading ? "The local model is still answering the previous question" : "Reconstruct this decision from stored evidence"}
                         className={cn(
-                          "w-full rounded-lg border px-3 py-2.5 text-left transition-colors",
+                          "w-full rounded-lg border px-3 py-2.5 text-left transition-colors disabled:cursor-wait",
                           active
                             ? "border-[color:var(--lamp)] bg-raised"
                             : "border-transparent hover:border-line hover:bg-raised",
@@ -329,7 +427,15 @@ export function ExplainView() {
         </div>
 
         <div className="space-y-4 lg:col-span-7">
-          {explanation.loading && !result ? (
+          {!explaining ? (
+            <Panel>
+              <EmptyState
+                icon={<Search className="h-5 w-5" strokeWidth={1.8} aria-hidden />}
+                title="Pick a recent decision"
+                description="Choose an action on the left, or ask a question about something the room did, to reconstruct its evidence."
+              />
+            </Panel>
+          ) : explanation.loading && !result ? (
             <Panel className="p-5">
               <Skeleton className="h-4 w-36" />
               <Skeleton className="mt-4 h-7 w-3/4" />
@@ -343,17 +449,26 @@ export function ExplainView() {
             </Panel>
           ) : result ? (
             <>
-              <Panel className="overflow-hidden">
+              <Panel className="overflow-hidden" aria-busy={explanation.loading || undefined}>
                 <div className="border-b border-line px-5 pb-4 pt-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Badge tone="sage">
-                      <Lightbulb className="h-3 w-3" strokeWidth={2} aria-hidden />
-                      Grounded answer
-                    </Badge>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone="sage">
+                        <Sparkles className="h-3 w-3" strokeWidth={2} aria-hidden />
+                        {provenance}
+                        {serverLatency ? <span className="num font-normal opacity-80">· {serverLatency}</span> : null}
+                      </Badge>
+                      {explanation.loading ? (
+                        <span className="flex items-center gap-1.5 text-2xs text-subtle">
+                          <Spinner className="h-3 w-3" />
+                          updating
+                        </span>
+                      ) : null}
+                    </div>
                     <SourceBadge source={explanation.source} />
                   </div>
                   <h2 className="mt-3 text-balance text-lg font-semibold leading-7 tracking-[-0.015em] text-fg">
-                    {result.question}
+                    {heading}
                   </h2>
                   <p className="mt-2 text-sm leading-7 text-muted">{result.answer}</p>
                 </div>
@@ -384,6 +499,9 @@ export function ExplainView() {
                   <h3 className="flex items-center gap-2 text-xs font-semibold text-fg">
                     <Activity className="h-3.5 w-3.5 text-[color:var(--subtle)]" strokeWidth={2} aria-hidden />
                     Evidence trail
+                    <span className="num text-2xs font-normal text-subtle">
+                      {steps.length} {steps.length === 1 ? "step" : "steps"}
+                    </span>
                   </h3>
                   <ol className="relative mt-3 space-y-4 border-l border-line pl-6">
                     {steps.map((step) => {

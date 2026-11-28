@@ -1,10 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import type { ActionDto, AssistantIntentDto, AutomationRuleDto, ExplainResultDto, IntentKind } from "@smarthome/shared";
+import type {
+  ActionDto,
+  AssistantIntentDto,
+  AutomationRuleDto,
+  ExplainEvidenceDto,
+  ExplainResultDto,
+  IntentKind,
+} from "@smarthome/shared";
 import {
   ArrowRight,
+  CircleAlert,
   Ear,
   Gauge,
   Lightbulb,
@@ -13,14 +21,17 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
+  Volume2,
   Workflow,
+  X,
   Zap,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import { useApiData } from "@/lib/use-api";
 import type { Source } from "@/lib/api";
-import { useToast } from "@/components/ui/toast";
-import { Badge, ExecutionBadge, PageHeader, Panel, PanelHeader, Spinner, StatusDot } from "@/components/ui";
+import { useApiData } from "@/lib/use-api";
+import { MAX_RECORDING_SECONDS, useVoiceRecorder } from "@/lib/use-voice-recorder";
+import { Badge, ExecutionBadge, PageHeader, Panel, PanelHeader, Spinner, StatusDot, Switch } from "@/components/ui";
 import { ASSISTANT_SUGGESTIONS, DEVICE_LABELS } from "@/lib/mock-data";
 import { cn } from "@/lib/format";
 
@@ -53,17 +64,67 @@ const INITIAL_MESSAGES: ChatMessage[] = [
   },
 ];
 
-function intentFromResult(result: AssistantIntentDto): {
-  actions?: ActionDto[];
-  rule?: AutomationRuleDto | null;
-  explanation?: ExplainResultDto | null;
-} {
-  const data = result.data as { actions?: ActionDto[]; explanation?: ExplainResultDto } | undefined;
-  return {
-    actions: result.action ? (data?.actions ?? [result.action]) : data?.actions,
-    rule: result.rule ?? null,
-    explanation: data?.explanation ?? null,
-  };
+const SPEAK_PREF_KEY = "griha-speak-replies";
+
+/** mm:ss for the recording strip. */
+function formatDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, totalSeconds);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+const EXECUTION_STATUSES = new Set(["PENDING", "OK", "TIMEOUT", "ERROR"]);
+
+/**
+ * Live intents answer with `data.results` (one entry per device) instead of
+ * full `ActionDto`s. Render the executed ones as command cards.
+ */
+function actionsFromResults(raw: unknown): ActionDto[] | undefined {
+  const results = (raw as { results?: unknown } | undefined)?.results;
+  if (!Array.isArray(results)) return undefined;
+  const now = new Date().toISOString();
+  const actions: ActionDto[] = [];
+  for (const entry of results as Array<Record<string, unknown>>) {
+    if (entry?.deduped === true || typeof entry?.device !== "string") continue;
+    const status = typeof entry.status === "string" && EXECUTION_STATUSES.has(entry.status) ? entry.status : "PENDING";
+    actions.push({
+      action_id: typeof entry.action_id === "number" ? entry.action_id : 0,
+      command_id: typeof entry.command_id === "string" ? entry.command_id : `cmd_${entry.device}`,
+      device: entry.device,
+      command: "SET",
+      previous_state: null,
+      new_state: typeof entry.state === "string" ? entry.state : "ON",
+      execution_status: status as ActionDto["execution_status"],
+      triggered_by: "llm",
+      rule_id: null,
+      rule_name: null,
+      requested_at: now,
+      executed_at: null,
+      error_code: null,
+      reason: null,
+    });
+  }
+  return actions.length > 0 ? actions : undefined;
+}
+
+function intentFromResult(
+  result: AssistantIntentDto,
+  utterance: string,
+): { actions?: ActionDto[]; rule?: AutomationRuleDto | null; explanation?: ExplainResultDto | null } {
+  const data = result.data as
+    | { actions?: ActionDto[]; results?: unknown; explanation?: ExplainResultDto; evidence?: ExplainEvidenceDto }
+    | undefined;
+  const actions = result.action ? (data?.actions ?? [result.action]) : (data?.actions ?? actionsFromResults(data?.results));
+  let explanation = data?.explanation ?? null;
+  if (!explanation && data?.evidence) {
+    explanation = {
+      question: utterance,
+      answer: result.reply,
+      evidence: data.evidence,
+      source: result.source,
+      latency_ms: result.latency_ms,
+    };
+  }
+  return { actions, rule: result.rule ?? null, explanation };
 }
 
 function ModeBadge({ source }: { source: Source | undefined }) {
@@ -77,16 +138,121 @@ function ModeBadge({ source }: { source: Source | undefined }) {
 }
 
 export function AssistantView() {
-  const { show: showToast } = useToast();
   const [messages, setMessages] = useState<ChatMessage[]>(INITIAL_MESSAGES);
   const [input, setInput] = useState("");
   const [thinking, setThinking] = useState(false);
+  const [thinkingSeconds, setThinkingSeconds] = useState(0);
+  const [speakReplies, setSpeakReplies] = useState(false);
+  const [audioState, setAudioState] = useState<"idle" | "requesting" | "playing">("idle");
+  const [audioFailed, setAudioFailed] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const speakAbortRef = useRef<AbortController | null>(null);
   const latestQuery = useApiData("assistant-latest", () => api.latestSensors());
   const devicesQuery = useApiData("assistant-devices", () => api.devices());
   const context = latestQuery.data;
   const contextDevices = devicesQuery.data ?? [];
+
+  /* ------------------------------------------------------------- playback */
+
+  const disposeAudio = useCallback(() => {
+    speakAbortRef.current?.abort();
+    speakAbortRef.current = null;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onplay = null;
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    audioRef.current = null;
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+  }, []);
+
+  const stopAudio = useCallback(() => {
+    disposeAudio();
+    setAudioState("idle");
+  }, [disposeAudio]);
+
+  /** Synthesise and play one reply through the local Piper endpoint. */
+  const speakReply = useCallback(
+    async (text: string) => {
+      if (!speakReplies) return;
+      disposeAudio();
+      setAudioFailed(false);
+      const controller = new AbortController();
+      speakAbortRef.current = controller;
+      setAudioState("requesting");
+      const outcome = await api.speak(text, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (speakAbortRef.current === controller) speakAbortRef.current = null;
+      if (!outcome.ok) {
+        setAudioState("idle");
+        if (outcome.code !== "cancelled") setAudioFailed(true);
+        return;
+      }
+      const url = URL.createObjectURL(outcome.data.blob);
+      audioUrlRef.current = url;
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.onplay = () => setAudioState("playing");
+      audio.onended = () => {
+        setAudioState("idle");
+        disposeAudio();
+      };
+      audio.onerror = () => {
+        setAudioState("idle");
+        setAudioFailed(true);
+        disposeAudio();
+      };
+      try {
+        await audio.play();
+      } catch {
+        // Autoplay blocked or unplayable WAV — the text reply is still on screen.
+        setAudioState("idle");
+        setAudioFailed(true);
+        disposeAudio();
+      }
+    },
+    [disposeAudio, speakReplies],
+  );
+
+  const toggleSpeakReplies = useCallback(() => {
+    const next = !speakReplies;
+    setSpeakReplies(next);
+    try {
+      window.localStorage.setItem(SPEAK_PREF_KEY, next ? "1" : "0");
+    } catch {
+      // Storage can be unavailable in private mode — the toggle still works.
+    }
+    if (!next) {
+      stopAudio();
+      setAudioFailed(false);
+    }
+  }, [speakReplies, stopAudio]);
+
+  useEffect(() => {
+    try {
+      setSpeakReplies(window.localStorage.getItem(SPEAK_PREF_KEY) === "1");
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      disposeAudio();
+    };
+  }, [disposeAudio]);
+
+  /* ----------------------------------------------------------------- chat */
 
   const scrollToBottom = useCallback(() => {
     const element = scrollRef.current;
@@ -99,6 +265,18 @@ export function AssistantView() {
     scrollToBottom();
   }, [messages, thinking, scrollToBottom]);
 
+  useEffect(() => {
+    if (!thinking) {
+      setThinkingSeconds(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setThinkingSeconds(Math.floor((Date.now() - started) / 1_000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [thinking]);
+
   const send = useCallback(
     async (raw: string) => {
       const text = raw.trim();
@@ -106,11 +284,12 @@ export function AssistantView() {
       const userMessage: ChatMessage = { id: `user-${Date.now()}`, role: "user", text };
       setMessages((previous) => [...previous, userMessage]);
       setInput("");
+      stopAudio();
+      setAudioFailed(false);
       setThinking(true);
       try {
         const result = await api.assistant(text);
         const intent = result.data;
-        const extracted = intentFromResult(intent);
         setMessages((previous) => [
           ...previous,
           {
@@ -120,32 +299,79 @@ export function AssistantView() {
             intent: intent.intent,
             confidence: intent.confidence,
             source: result.source,
-            actions: extracted.actions,
-            rule: extracted.rule,
-            explanation: extracted.explanation,
+            ...intentFromResult(intent, text),
+          },
+        ]);
+        void speakReply(intent.reply);
+      } catch {
+        setMessages((previous) => [
+          ...previous,
+          {
+            id: `assistant-${Date.now()}`,
+            role: "assistant",
+            text: "I couldn't reach the local assistant. Check that the backend is running, then try again — the rest of the console keeps working with demo data.",
           },
         ]);
       } finally {
         setThinking(false);
       }
     },
-    [thinking],
+    [speakReply, stopAudio, thinking],
   );
 
+  /* ---------------------------------------------------------------- voice */
+
+  const onTranscript = useCallback(
+    (text: string) => {
+      setInput(text);
+      void send(text);
+    },
+    [send],
+  );
+  const voice = useVoiceRecorder(onTranscript);
+
   const reset = useCallback(() => {
+    voice.cancel();
+    voice.dismissError();
     setMessages(INITIAL_MESSAGES);
     setThinking(false);
     setInput("");
+    stopAudio();
     inputRef.current?.focus();
-  }, []);
+  }, [stopAudio, voice]);
 
-  const lastAssistant = useMemo(() => [...messages].reverse().find((message) => message.role === "assistant"), [messages]);
+  const handleMic = useCallback(() => {
+    if (thinking) return;
+    if (voice.phase === "recording") {
+      voice.stop();
+      return;
+    }
+    if (voice.phase === "requesting" || voice.phase === "transcribing") {
+      voice.cancel();
+      return;
+    }
+    stopAudio();
+    void voice.start();
+  }, [stopAudio, thinking, voice]);
+
+  const micLabel =
+    voice.phase === "recording"
+      ? "Stop recording and transcribe"
+      : voice.phase === "requesting"
+        ? "Cancel microphone request"
+        : voice.phase === "transcribing"
+          ? "Cancel transcription"
+          : thinking
+            ? "Wait for the current reply before recording"
+            : "Record a voice message";
+
+  const voiceBusy = voice.phase === "requesting" || voice.phase === "recording" || voice.phase === "transcribing";
 
   return (
     <div className="animate-fade-up">
       <PageHeader
         title="Assistant"
-        lead="Ask in plain language. The assistant turns your sentence into a validated intent, then the server executes it — the language model never touches the MQTT broker directly."
+        lead="Ask in plain language — type it or speak it. The assistant turns your sentence into a validated intent, then the server executes it; the language model never touches the MQTT broker directly."
       >
         <button type="button" className="btn-quiet" onClick={reset}>
           <RefreshCw className="h-4 w-4" strokeWidth={1.9} aria-hidden />
@@ -305,7 +531,9 @@ export function AssistantView() {
                       style={{ backgroundColor: "var(--subtle)", animationDelay: `${dot * 120}ms` }}
                     />
                   ))}
-                  <span className="ml-1.5 text-2xs text-subtle">thinking locally…</span>
+                  <span className="ml-1.5 text-2xs text-subtle">
+                    thinking locally…{thinkingSeconds >= 2 ? ` ${thinkingSeconds}s` : ""}
+                  </span>
                 </span>
               </div>
             ) : null}
@@ -317,7 +545,8 @@ export function AssistantView() {
                 <button
                   key={suggestion}
                   type="button"
-                  className="shrink-0 rounded-full border border-line px-3 py-1.5 text-2xs text-muted transition-colors hover:border-[color:var(--line-strong)] hover:bg-raised hover:text-fg"
+                  disabled={thinking}
+                  className="shrink-0 rounded-full border border-line px-3 py-1.5 text-2xs text-muted transition-colors hover:border-[color:var(--line-strong)] hover:bg-raised hover:text-fg disabled:opacity-40"
                   onClick={() => void send(suggestion)}
                 >
                   {suggestion}
@@ -333,41 +562,173 @@ export function AssistantView() {
             >
               <button
                 type="button"
-                className="icon-btn h-10 w-10 shrink-0"
-                aria-label="Voice input (not available yet)"
-                title="Voice input arrives with the offline voice module"
-                onClick={() =>
-                  showToast("Voice input is part of the offline voice module — the mic will call the local STT endpoint. For now, type instead.", "info")
+                className={cn(
+                  "icon-btn h-10 w-10 shrink-0",
+                  voice.phase === "recording" && "border-transparent text-[color:var(--lamp-ink)] hover:text-[color:var(--lamp-ink)]",
+                )}
+                style={voice.phase === "recording" ? { backgroundColor: "var(--clay)", borderColor: "transparent" } : undefined}
+                aria-label={micLabel}
+                aria-pressed={voice.phase === "recording"}
+                title={
+                  voice.phase === "idle"
+                    ? `Record a voice message (up to ${MAX_RECORDING_SECONDS} s) — transcribed on this machine`
+                    : micLabel
                 }
+                disabled={thinking && voice.phase === "idle"}
+                onClick={handleMic}
               >
-                <Mic className="h-4 w-4" strokeWidth={1.9} aria-hidden />
+                {voice.phase === "recording" ? (
+                  <Square className="h-3.5 w-3.5 fill-current" strokeWidth={2} aria-hidden />
+                ) : voice.phase === "requesting" || voice.phase === "transcribing" ? (
+                  <Spinner className="h-4 w-4" />
+                ) : (
+                  <Mic className="h-4 w-4" strokeWidth={1.9} aria-hidden />
+                )}
               </button>
-              <label htmlFor="assistant-input" className="sr-only">
-                Message the assistant
-              </label>
-              <input
-                id="assistant-input"
-                ref={inputRef}
-                className="field h-10"
-                value={input}
-                onChange={(event) => setInput(event.target.value)}
-                placeholder="Ask about the room, or say “turn off the lights”"
-                autoComplete="off"
-              />
+
+              {voice.phase === "idle" ? (
+                <>
+                  <label htmlFor="assistant-input" className="sr-only">
+                    Message the assistant
+                  </label>
+                  <input
+                    id="assistant-input"
+                    ref={inputRef}
+                    className="field h-10"
+                    value={input}
+                    onChange={(event) => setInput(event.target.value)}
+                    placeholder="Ask about the room, say “turn off the lights”, or tap the mic"
+                    autoComplete="off"
+                  />
+                </>
+              ) : (
+                <div className="flex h-10 min-w-0 flex-1 items-center gap-2.5 rounded-lg border border-line bg-bg-soft px-3">
+                  <span className="sr-only" aria-live="polite">
+                    {voice.phase === "requesting"
+                      ? "Waiting for microphone permission"
+                      : voice.phase === "recording"
+                        ? "Recording started. Use the mic button to stop and transcribe."
+                        : "Recording stopped. Transcribing on this machine."}
+                  </span>
+                  {voice.phase === "recording" ? (
+                    <>
+                      <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden>
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60" style={{ backgroundColor: "var(--clay)" }} />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full" style={{ backgroundColor: "var(--clay)" }} />
+                      </span>
+                      <span className="shrink-0 text-2xs font-semibold text-fg">Listening</span>
+                      <span className="num shrink-0 text-2xs text-muted" aria-label={`${voice.seconds} seconds recorded`}>
+                        {formatDuration(voice.seconds)}
+                      </span>
+                      <span className="hidden truncate text-2xs text-subtle sm:inline">tap the square to transcribe</span>
+                      <button
+                        type="button"
+                        onClick={voice.cancel}
+                        className="ml-auto shrink-0 text-2xs font-semibold text-subtle underline-offset-4 hover:text-fg hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : voice.phase === "requesting" ? (
+                    <>
+                      <Spinner className="h-3.5 w-3.5 shrink-0 text-subtle" />
+                      <span className="truncate text-2xs text-muted">Waiting for microphone permission…</span>
+                      <button
+                        type="button"
+                        onClick={voice.cancel}
+                        className="ml-auto shrink-0 text-2xs font-semibold text-subtle underline-offset-4 hover:text-fg hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <Spinner className="h-3.5 w-3.5 shrink-0 text-subtle" />
+                      <span className="truncate text-2xs text-muted">Transcribing on this machine…</span>
+                      <button
+                        type="button"
+                        onClick={voice.cancel}
+                        className="ml-auto shrink-0 text-2xs font-semibold text-subtle underline-offset-4 hover:text-fg hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
               <button
                 type="submit"
                 className="btn-primary h-10 w-10 shrink-0 !rounded-full !px-0"
-                disabled={!input.trim() || thinking}
+                disabled={!input.trim() || thinking || voiceBusy}
                 aria-label="Send message"
               >
                 {thinking ? <Spinner className="h-4 w-4" /> : <Send className="h-4 w-4" strokeWidth={2} aria-hidden />}
               </button>
             </form>
-            <p className="mt-2 flex items-center gap-1.5 text-2xs text-subtle">
-              <Ear className="h-3 w-3" strokeWidth={2} aria-hidden />
-              Mic and speaker are wired to the offline voice module in a later phase.
-              {lastAssistant?.source === "mock" ? " Replies are mocked in the browser until the local LLM endpoint runs." : null}
-            </p>
+
+            {voice.error ? (
+              <div
+                role="alert"
+                className="mt-2 flex items-start gap-2 rounded-lg border border-line bg-bg-soft px-3 py-2 text-2xs leading-4 text-muted"
+              >
+                <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[color:var(--clay)]" strokeWidth={2} aria-hidden />
+                <p className="min-w-0">{voice.error.message}</p>
+                <div className="ml-auto flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      voice.dismissError();
+                      void voice.start();
+                    }}
+                    className="font-semibold text-[color:var(--lamp)] underline-offset-4 hover:underline"
+                  >
+                    Try again
+                  </button>
+                  <button type="button" onClick={voice.dismissError} aria-label="Dismiss voice error" className="text-subtle hover:text-fg">
+                    <X className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-2">
+              <div className="flex items-center gap-2">
+                <Switch checked={speakReplies} onChange={toggleSpeakReplies} label="Speak assistant replies aloud" />
+                <span className="flex items-center gap-1.5 text-2xs text-muted">
+                  <Volume2 className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
+                  Speak replies
+                </span>
+              </div>
+              {audioState === "requesting" ? (
+                <span className="flex items-center gap-1.5 text-2xs text-subtle">
+                  <Spinner className="h-3 w-3" />
+                  voicing reply locally…
+                </span>
+              ) : null}
+              {audioState === "playing" ? (
+                <span className="flex items-center gap-2 text-2xs text-subtle">
+                  <span className="flex items-end gap-0.5" aria-hidden>
+                    {[0, 1, 2].map((bar) => (
+                      <span
+                        key={bar}
+                        className="w-0.5 animate-bounce rounded-full bg-[color:var(--sage)]"
+                        style={{ height: `${6 + bar * 3}px`, animationDelay: `${bar * 120}ms` }}
+                      />
+                    ))}
+                  </span>
+                  playing
+                  <button type="button" onClick={stopAudio} className="font-semibold text-subtle underline-offset-4 hover:text-fg hover:underline">
+                    Stop
+                  </button>
+                </span>
+              ) : null}
+              {audioFailed && audioState === "idle" ? <span className="text-2xs text-subtle">speaker unavailable — replies stay on screen</span> : null}
+              <p className="ml-auto flex items-center gap-1.5 text-2xs text-subtle">
+                <Ear className="h-3 w-3" strokeWidth={2} aria-hidden />
+                Audio stays on this laptop · whisper.cpp + Piper
+              </p>
+            </div>
           </div>
         </Panel>
 
@@ -420,7 +781,8 @@ export function AssistantView() {
 
           <p className="px-1 text-2xs leading-5 text-subtle">
             Replies are generated on the local server. When the LLM endpoint is offline the interface keeps working
-            with demo replies, marked as such above.
+            with demo replies, marked as such above; the mic then reports the voice service as unavailable instead of
+            inventing a transcript.
           </p>
         </aside>
       </div>
