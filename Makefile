@@ -9,8 +9,8 @@ COMPOSE := docker compose
 .DEFAULT_GOAL := help
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
-        db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke sim sim-idle \
-        sim-control sim-sensor seed web stt tts offline-check
+        db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
+        sim sim-idle sim-control sim-sensor seed web stt tts offline-check
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -71,6 +71,9 @@ resilience-smoke: ## Phase 8 failure-mode test (broker restart, LWT, timeouts, c
 
 touch-smoke: ## Real-hardware touch panel test (needs both real ESP32s + backend)
 	cd backend && pnpm exec tsx src/tools/touch-smoke.ts
+
+blink: ## Demo effect: blink all lights (make blink CYCLES=3 ON_MS=1000 OFF_MS=1000)
+	./scripts/blink-lights.sh "$(or $(CYCLES),3)" "$(or $(ON_MS),1000)" "$(or $(OFF_MS),1000)"
 
 sim: ## Run the ESP32 simulator (realistic demo mode)
 	cd backend && pnpm exec tsx src/tools/simulator.ts
