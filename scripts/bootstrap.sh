@@ -66,7 +66,8 @@ GRAFANA_ADMIN_PASSWORD=$(rand)
 # ---- Backend API / Next.js frontend ----
 API_PORT=8000
 WEB_PORT=3000
-NEXT_PUBLIC_API_URL=http://localhost:8000
+# Leave empty (recommended): UI calls same-origin /api (Next proxies to the backend)
+NEXT_PUBLIC_API_URL=
 
 # ---- Ollama (local LLM) ----
 OLLAMA_PORT=11434

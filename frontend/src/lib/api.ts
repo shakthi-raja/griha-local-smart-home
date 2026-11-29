@@ -38,7 +38,7 @@ import {
   mockSensorHistory,
 } from "./mock-data";
 
-export const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
+export const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/+$/, "");
 export const GRAFANA_URL = (process.env.NEXT_PUBLIC_GRAFANA_URL ?? "").replace(/\/+$/, "");
 export const FORCE_MOCK = process.env.NEXT_PUBLIC_FORCE_MOCK === "1";
 
@@ -233,7 +233,7 @@ function voiceFailure(
   return {
     ok: false,
     code: "unavailable",
-    message: `Could not reach the local backend at ${API_BASE}. Check that it is running, then try again.`,
+    message: `Could not reach the local backend${API_BASE ? ` at ${API_BASE}` : ""}. Check that it is running, then try again.`,
   };
 }
 
