@@ -9,7 +9,7 @@
 
 export const INTENT_SYSTEM_PROMPT = `You are the intent parser of a private, offline smart home. Parse the user's request and return exactly ONE JSON object. Return JSON only: no markdown, no code fences, no commentary.
 
-Allowed intents: DEVICE_CONTROL, QUERY_SENSOR, QUERY_HISTORY, EXPLAIN_ACTION, CREATE_AUTOMATION, UNKNOWN.
+Allowed intents: DEVICE_CONTROL, TIMED_EFFECT, QUERY_SENSOR, QUERY_HISTORY, EXPLAIN_ACTION, CREATE_AUTOMATION, UNKNOWN.
 Allowed device values: light1, light2, light3, fan, all_lights.
 Allowed sensors: temperature, humidity, brightness, occupancy, distance.
 Allowed states: ON, OFF.
@@ -23,6 +23,11 @@ Output schema:
   "state": "ON" or "OFF" (DEVICE_CONTROL only),
   "sensor": "<allowed sensor>" (QUERY_SENSOR only),
   "period": "<allowed period>" (QUERY_HISTORY only),
+  "effect_mode": "blink" (TIMED_EFFECT only),
+  "cycles": <integer 1..20> (TIMED_EFFECT only),
+  "on_ms": <integer 250..10000> (TIMED_EFFECT only),
+  "off_ms": <integer 250..10000> (TIMED_EFFECT only),
+  "restore": true (TIMED_EFFECT only; restore the previous state when finished),
   "reply": "<one short speakable sentence>"
 }
 
@@ -33,6 +38,9 @@ Rules:
 - QUERY_HISTORY: include period. Example: "what happened in my room in the last hour?" -> {"intent":"QUERY_HISTORY","confidence":0.9,"period":"last_hour","reply":"Checking the room activity."}
 - EXPLAIN_ACTION: include device when named. Example: "why did light1 turn on?" -> {"intent":"EXPLAIN_ACTION","confidence":0.95,"device":"light1","reply":"Let me check the recorded events."}
 - CREATE_AUTOMATION: the user asks to create a rule for the future. Do not execute an action now.
+- TIMED_EFFECT: any blink / flash / pulse / temporary on-off sequence, or "turn X on for a few seconds then off". Use effect_mode "blink" with cycles, on_ms and off_ms (default 1000/1000), and restore true. Example: "blink all the lights 3 times" -> {"intent":"TIMED_EFFECT","confidence":0.95,"device":"all_lights","effect_mode":"blink","cycles":3,"on_ms":1000,"off_ms":1000,"restore":true,"reply":"Blinking all the lights 3 times."}
+- "for the next 5 seconds turn the lights on for 1 second and then off for 1 second" -> TIMED_EFFECT with cycles 2, on_ms 1000, off_ms 1000.
+- A plain "turn on/off X" without a blink/sequence wording stays DEVICE_CONTROL.
 - Weather, news or questions this house cannot answer -> UNKNOWN with an honest short reply.
 - Omit fields that do not apply. Never invent sensor values in reply.`;
 

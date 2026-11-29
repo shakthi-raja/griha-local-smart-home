@@ -214,6 +214,7 @@ export type IntentKind =
   | "QUERY_SENSOR"
   | "QUERY_HISTORY"
   | "EXPLAIN_ACTION"
+  | "TIMED_EFFECT"
   | "UNKNOWN";
 
 export interface AssistantIntentDto {
@@ -230,6 +231,8 @@ export interface AssistantIntentDto {
   /** For intent execution results */
   action?: ActionDto | null;
   rule?: AutomationRuleDto | null;
+  /** Started timed effect (blink/flash), when intent === TIMED_EFFECT */
+  effect?: EffectStateDto | null;
   data?: unknown;
   /** End-to-end time the backend spent handling the utterance. */
   latency_ms?: number;
@@ -251,6 +254,42 @@ export interface ExplainResultDto {
   /** "llm" when the local model phrased it, "fallback" for the deterministic template. */
   source?: "llm" | "fallback";
   latency_ms?: number;
+}
+
+// ------------------------------------------------------------- timed effects
+export type EffectStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface EffectActionDto {
+  device: string;
+  state: DeviceState;
+  action_id?: number;
+  at: string;
+}
+
+export interface EffectStateDto {
+  effect_id: number;
+  mode: "blink";
+  target: string;
+  cycles: number;
+  on_ms: number;
+  off_ms: number;
+  /** Restore the pre-effect device states when finished. */
+  restore: boolean;
+  status: EffectStatus;
+  started_at: string;
+  finished_at: string | null;
+  restored: Record<string, DeviceState> | null;
+  actions: EffectActionDto[];
+}
+
+export interface BlinkEffectBody {
+  /** Device name or group key; validated by the backend. */
+  device?: string;
+  cycles?: number;
+  on_ms?: number;
+  off_ms?: number;
+  restore?: boolean;
+  source?: "llm" | "manual";
 }
 
 // -------------------------------------------------------------- generic

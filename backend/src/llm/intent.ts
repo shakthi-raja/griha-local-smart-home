@@ -9,6 +9,7 @@ import { INTENT_SYSTEM_PROMPT } from "./prompts";
 const intentSchema = z.object({
   intent: z.enum([
     "DEVICE_CONTROL",
+    "TIMED_EFFECT",
     "QUERY_SENSOR",
     "QUERY_HISTORY",
     "EXPLAIN_ACTION",
@@ -20,6 +21,11 @@ const intentSchema = z.object({
   state: z.enum(["ON", "OFF"]).optional(),
   sensor: z.enum(["temperature", "humidity", "brightness", "occupancy", "distance"]).optional(),
   period: z.string().optional(),
+  effect_mode: z.enum(["blink"]).optional(),
+  cycles: z.number().int().min(1).max(20).optional(),
+  on_ms: z.number().int().min(250).max(10_000).optional(),
+  off_ms: z.number().int().min(250).max(10_000).optional(),
+  restore: z.boolean().optional(),
   reply: z.string().max(400).optional(),
 });
 
@@ -36,6 +42,11 @@ export interface IntentParseResult {
     state?: "ON" | "OFF";
     sensor?: SensorType;
     period?: string;
+    effect_mode?: "blink";
+    cycles?: number;
+    on_ms?: number;
+    off_ms?: number;
+    restore?: boolean;
     reply?: string;
   };
   source: "llm" | "fallback";
@@ -59,6 +70,22 @@ function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parse
     case "DEVICE_CONTROL":
       if (!device || !state) return null;
       return { intent: "DEVICE_CONTROL", confidence, device, state, reply: raw.reply };
+    case "TIMED_EFFECT": {
+      const mode = raw.effect_mode ?? "blink";
+      if (mode !== "blink") return null;
+      const allLights = /\ball\s+(?:the\s+)?lights?\b/i.test(text) || /\bthe\s+lights\b/i.test(text);
+      return {
+        intent: "TIMED_EFFECT",
+        confidence,
+        device: allLights ? "all_lights" : (device ?? "all_lights"),
+        effect_mode: "blink",
+        cycles: raw.cycles ?? 3,
+        on_ms: raw.on_ms ?? 1000,
+        off_ms: raw.off_ms ?? 1000,
+        restore: raw.restore ?? true,
+        reply: raw.reply,
+      };
+    }
     case "QUERY_SENSOR":
       if (!sensor || !SENSORS.includes(sensor)) return null;
       return { intent: "QUERY_SENSOR", confidence, sensor, reply: raw.reply };

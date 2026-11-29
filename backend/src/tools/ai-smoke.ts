@@ -70,6 +70,12 @@ interface AssistantResponse {
   data?: {
     evidence?: { action?: { action_id: number } | null };
   };
+  effect?: {
+    effect_id: number;
+    status: string;
+    cycles: number;
+    actions: unknown[];
+  } | null;
   action?: { action_id: number; execution_status: string } | null;
 }
 
@@ -246,6 +252,34 @@ async function main(): Promise<void> {
       }
     } else {
       bad(`TTS failed: HTTP ${speech.status}`);
+    }
+
+    // ------------------------------------------------ 6d. timed effect intent
+    const effectIntent = await api<AssistantResponse>("/api/assistant/intent", {
+      method: "POST",
+      body: JSON.stringify({ text: "blink all the lights twice" }),
+    });
+    const effectId = effectIntent.body.effect?.effect_id;
+    if (effectIntent.status === 200 && effectIntent.body.intent === "TIMED_EFFECT" && effectId !== undefined) {
+      ok(`intent TIMED_EFFECT started effect #${effectId}: "${effectIntent.body.reply}"`);
+      let effectFinished = false;
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        await sleep(400);
+        const effect = await api<{ status: string; actions: unknown[]; restored?: unknown }>(
+          `/api/effects/${effectId}`,
+        );
+        if (effect.body.status === "completed") {
+          effectFinished = true;
+          const actions = Array.isArray(effect.body.actions) ? effect.body.actions.length : 0;
+          if (actions >= 2) ok(`effect completed with ${actions} recorded actions`);
+          else bad(`effect completed but recorded only ${actions} actions`);
+          break;
+        }
+        if (effect.body.status !== "running") break;
+      }
+      if (!effectFinished) bad("timed effect did not complete in time");
+    } else {
+      bad(`timed-effect intent failed: ${JSON.stringify(effectIntent.body)}`);
     }
 
     // ------------------------------------------------ cleanup

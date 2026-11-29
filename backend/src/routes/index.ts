@@ -10,6 +10,7 @@ import { systemRoutes } from "./system";
 import { assistantRoutes } from "./assistant";
 import { explainRoutes } from "./explain";
 import { voiceRoutes } from "./voice";
+import { effectRoutes } from "./effects";
 
 /** All REST routes are mounted under /api by server.ts. */
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
@@ -24,4 +25,5 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await app.register(assistantRoutes);
   await app.register(explainRoutes);
   await app.register(voiceRoutes);
+  await app.register(effectRoutes);
 }

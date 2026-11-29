@@ -53,6 +53,19 @@ export async function getActiveOverrides(): Promise<Map<DeviceName, ActiveOverri
   return result;
 }
 
+/** Remove manual overrides for specific devices (used after a timed effect). */
+export async function clearOverridesFor(devices: DeviceName[]): Promise<void> {
+  if (devices.length === 0) return;
+  try {
+    await exec(
+      `DELETE FROM device_overrides WHERE device_key IN (${devices.map(() => "?").join(",")})`,
+      devices,
+    );
+  } catch (err) {
+    logger.warn({ err }, "Could not clear overrides for devices");
+  }
+}
+
 export async function clearExpiredOverrides(): Promise<void> {
   try {
     await exec(`DELETE FROM device_overrides WHERE expires_at <= NOW(3)`);

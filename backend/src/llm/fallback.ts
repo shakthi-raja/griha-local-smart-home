@@ -15,6 +15,11 @@ export interface ParsedIntent {
   state?: DeviceState;
   sensor?: SensorType;
   period?: string;
+  effect_mode?: "blink";
+  cycles?: number;
+  on_ms?: number;
+  off_ms?: number;
+  restore?: boolean;
   reply?: string;
 }
 
@@ -43,7 +48,7 @@ const DEVICE_WORDS: Array<[RegExp, DeviceName]> = [
   [/\bfan\b/, "fan"],
 ];
 
-const ALL_LIGHTS = /\b(?:all\s+(?:the\s+)?lights|the\s+lights|lights)\b/;
+const ALL_LIGHTS = /\b(?:all\s+(?:the\s+)?lights?|the\s+lights|lights)\b/;
 
 /** Normalise a device mention ("light 2", "lamp", "all lights", "the fan"). */
 export function normalizeDevice(text: string): DeviceName | "all_lights" | undefined {
@@ -90,6 +95,59 @@ function askForAutomationCondition(): ParsedRule | null {
   return null;
 }
 
+interface BlinkRequest {
+  device?: DeviceName | "all_lights";
+  cycles: number;
+  on_ms: number;
+  off_ms: number;
+}
+
+/** Detect "blink/flash X N times" and "on for 1s then off for 1s" sequences. */
+function parseBlinkRequest(text: string): BlinkRequest | null {
+  const blinkWord = /\b(?:blink|blinking|flash|flashing|pulse|pulsing|strobe|flicker)\b/;
+  const sequencePhrase = /\bturn\b.*\bon\b.*\bthen\b.*\b(?:off|of)\b/;
+  if (!blinkWord.test(text) && !sequencePhrase.test(text)) return null;
+
+  let cycles: number | undefined;
+  const times = /(\d+)\s*(?:times|x)\b/.exec(text);
+  if (times) cycles = Number.parseInt(times[1] ?? "", 10);
+  if (/\btwice\b/.test(text)) cycles = 2;
+  if (/\bthrice\b/.test(text)) cycles = 3;
+  if (/\bonce\b/.test(text)) cycles = 1;
+
+  const parseMs = (pattern: RegExp): number | undefined => {
+    const match = pattern.exec(text);
+    if (!match) return undefined;
+    const value = Number.parseInt(match[1] ?? "", 10);
+    if (!Number.isFinite(value)) return undefined;
+    const unit = match[2] ?? "s";
+    const ms = unit.startsWith("ms") ? value : value * 1000;
+    return Math.min(10_000, Math.max(250, ms));
+  };
+  const onMs =
+    parseMs(/\bon\b[^.]*?(\d+)\s*(ms|milliseconds?|seconds?|secs?|s)\b/) ??
+    parseMs(/(\d+)\s*(ms|milliseconds?|seconds?|secs?|s)\s*on\b/) ??
+    1000;
+  const offMs =
+    parseMs(/\boff\b[^.]*?(\d+)\s*(ms|milliseconds?|seconds?|secs?|s)\b/) ?? onMs;
+
+  const total = /(?:for|next)\s+(\d+)\s*(?:seconds?|secs?|s)\b/.exec(text);
+  if (cycles === undefined) {
+    if (total) {
+      cycles = Math.max(1, Math.round((Number.parseInt(total[1] ?? "2", 10) * 1000) / (onMs + offMs)));
+    } else {
+      cycles = 3;
+    }
+  }
+
+  return {
+    device: normalizeDevice(text) ?? "all_lights",
+    cycles: Math.min(20, Math.max(1, cycles)),
+    on_ms: onMs,
+    off_ms: offMs,
+  };
+}
+
 /** Deterministic intent parser. */
 export function parseIntentFallback(rawText: string): ParsedIntent {
   const text = rawText.toLowerCase().trim();
@@ -113,6 +171,21 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
       device,
       period: detectPeriod(text),
       reply: "Checking the room activity.",
+    };
+  }
+
+  const blink = parseBlinkRequest(text);
+  if (blink) {
+    return {
+      intent: "TIMED_EFFECT",
+      confidence: 0.85,
+      device: blink.device,
+      effect_mode: "blink",
+      cycles: blink.cycles,
+      on_ms: blink.on_ms,
+      off_ms: blink.off_ms,
+      restore: true,
+      reply: `Blinking ${blink.device === "all_lights" ? "all the lights" : blink.device} ${blink.cycles} time${blink.cycles === 1 ? "" : "s"}.`,
     };
   }
 

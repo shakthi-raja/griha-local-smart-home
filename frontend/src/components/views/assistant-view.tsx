@@ -53,6 +53,7 @@ const INTENT_LABEL: Record<IntentKind, string> = {
   QUERY_SENSOR: "Sensor reading",
   QUERY_HISTORY: "History",
   EXPLAIN_ACTION: "Explanation",
+  TIMED_EFFECT: "Timed effect",
   UNKNOWN: "General",
 };
 

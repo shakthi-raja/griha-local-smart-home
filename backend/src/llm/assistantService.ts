@@ -11,6 +11,7 @@ import { sendCommand } from "../services/actionService";
 import { automationEngine } from "../services/automationEngine";
 import { fetchActionDetail } from "../services/historyService";
 import { createRule } from "../services/ruleService";
+import { startBlinkEffect } from "../services/effectService";
 import { sensorStore } from "../services/sensorStore";
 import { explainQuestion } from "./explainService";
 import { parseUserIntent } from "./intent";
@@ -199,6 +200,28 @@ export async function handleAssistantUtterance(rawText: string): Promise<Assista
           intent.action = detail?.action ?? null;
         }
         intent.data = { results: outcomes, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "TIMED_EFFECT": {
+        const effect = await startBlinkEffect({
+          device: parsed.device ?? "all_lights",
+          cycles: parsed.cycles,
+          on_ms: parsed.on_ms,
+          off_ms: parsed.off_ms,
+          restore: parsed.restore ?? true,
+          source: "llm",
+        });
+        intent.effect = effect;
+        intent.device =
+          effect.target === "all_lights"
+            ? "all_lights"
+            : isDeviceName(effect.target)
+              ? effect.target
+              : undefined;
+        const label = effect.target === "all_lights" ? "all the lights" : effect.target;
+        intent.reply = `Blinking ${label} ${effect.cycles} time${effect.cycles === 1 ? "" : "s"} (${effect.on_ms / 1000}s on / ${effect.off_ms / 1000}s off). I will restore the previous state afterwards.`;
+        intent.data = { effect_id: effect.effect_id, parse_latency_ms: parseLatency };
         break;
       }
 
