@@ -10,7 +10,8 @@ COMPOSE := docker compose
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
         db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
-        sim sim-idle sim-control sim-sensor seed web stt tts offline-check
+        sim sim-idle sim-control sim-sensor seed web stt tts offline-check \
+        llm-speed llm-warm llm-reset cpu-performance cpu-powersave
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -74,6 +75,25 @@ touch-smoke: ## Real-hardware touch panel test (needs both real ESP32s + backend
 
 blink: ## Demo effect: blink all lights (make blink CYCLES=3 ON_MS=1000 OFF_MS=1000)
 	./scripts/blink-lights.sh "$(or $(CYCLES),3)" "$(or $(ON_MS),1000)" "$(or $(OFF_MS),1000)"
+
+llm-speed: ## Check load / CPU governor / assistant latency (add WITH_LLM=1 for explanations)
+	./scripts/llm-speed.sh $(if $(WITH_LLM),--with-llm,)
+
+llm-warm: ## Load the local model + explanation prompt into RAM
+	curl -s -X POST http://127.0.0.1:$${API_PORT:-8000}/api/assistant/warm | jq .
+
+llm-reset: ## Restart Ollama (clears stalled/aborted generations) and re-warm the model
+	docker restart sh-ollama
+	sleep 4
+	curl -s -X POST http://127.0.0.1:$${API_PORT:-8000}/api/assistant/warm | jq .
+
+cpu-performance: ## Switch CPU governor to performance (needs sudo; type your password)
+	@echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null
+	@echo "governor: $$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+
+cpu-powersave: ## Switch CPU governor back to powersave (needs sudo)
+	@echo powersave | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null
+	@echo "governor: $$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
 
 sim: ## Run the ESP32 simulator (realistic demo mode)
 	cd backend && pnpm exec tsx src/tools/simulator.ts

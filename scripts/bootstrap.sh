@@ -76,6 +76,8 @@ OLLAMA_URL=http://127.0.0.1:11434
 LLM_ENABLED=true
 # auto = LLM with deterministic fallback, llm = LLM only, fallback = no LLM
 LLM_MODE=auto
+# true = instant deterministic answers for simple commands/queries; LLM for rules/explanations
+LLM_FAST_PATH=true
 EOF
   chmod 600 .env
 fi

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { config } from "../config";
-import { llmHealth } from "../llm/ollama";
+import { llmHealth, prewarmLlm } from "../llm/ollama";
 import { handleAssistantUtterance, createAutomationFromText } from "../llm/assistantService";
 import { parseWith } from "./util";
 
@@ -22,6 +22,13 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
     const result = await createAutomationFromText(text);
     reply.code(201);
     return result;
+  });
+
+  /** Load the model + explanation prompt into RAM (useful after a restart). */
+  app.post("/assistant/warm", async () => {
+    const started = Date.now();
+    await prewarmLlm();
+    return { warmed: true, took_ms: Date.now() - started, model: config.OLLAMA_MODEL };
   });
 
   app.get("/assistant/health", async () => {

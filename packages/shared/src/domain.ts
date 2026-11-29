@@ -236,8 +236,8 @@ export interface AssistantIntentDto {
   data?: unknown;
   /** End-to-end time the backend spent handling the utterance. */
   latency_ms?: number;
-  /** Whether the local LLM parsed it or the deterministic fallback. */
-  source?: "llm" | "fallback";
+  /** "fast" = instant deterministic parser, "llm" = local model, "fallback" = deterministic after an LLM failure. */
+  source?: "llm" | "fallback" | "fast";
 }
 
 export interface ExplainEvidenceDto {

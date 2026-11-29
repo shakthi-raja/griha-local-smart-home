@@ -49,7 +49,7 @@ export interface IntentParseResult {
     restore?: boolean;
     reply?: string;
   };
-  source: "llm" | "fallback";
+  source: "llm" | "fallback" | "fast";
   latencyMs: number;
 }
 
@@ -109,12 +109,39 @@ function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parse
 
 const EXPLAIN_PATTERN = /^(?:why|how come|explain|what caused|what made)\b|\bwhy (?:did|was|is)\b/i;
 
+/**
+ * Simple, unambiguous utterances (turn on/off a device, read a sensor, ask for
+ * recent activity, blink effect) are handled instantly by the deterministic
+ * parser. The LLM is kept for natural-language rules, explanations and
+ * anything ambiguous - which is where it actually adds value.
+ */
+function isFastPathCandidate(parsed: IntentParseResult["parsed"], text: string): boolean {
+  if (!config.LLM_FAST_PATH) return false;
+  if (text.length > 140) return false;
+  switch (parsed.intent) {
+    case "DEVICE_CONTROL":
+      return Boolean(parsed.device && parsed.state);
+    case "QUERY_SENSOR":
+      return Boolean(parsed.sensor);
+    case "QUERY_HISTORY":
+      return Boolean(parsed.period);
+    case "TIMED_EFFECT":
+      return Boolean(parsed.effect_mode);
+    default:
+      return false;
+  }
+}
+
 export async function parseUserIntent(text: string): Promise<IntentParseResult> {
   const fallback: IntentParseResult = {
     parsed: parseIntentFallback(text),
     source: "fallback",
     latencyMs: 0,
   };
+
+  if (isFastPathCandidate(fallback.parsed, text)) {
+    return { ...fallback, source: "fast" };
+  }
 
   // "Why did X happen?" is unambiguous: skip the intent LLM call and let the
   // explainability service do the one LLM call it needs. Saves ~5 s per voice
@@ -130,8 +157,8 @@ export async function parseUserIntent(text: string): Promise<IntentParseResult> 
       system: INTENT_SYSTEM_PROMPT,
       user: text,
       schema: intentSchema,
-      numPredict: 220,
-      timeoutMs: 45_000,
+      numPredict: 120,
+      timeoutMs: 25_000,
     });
     const normalized = normalizeIntent(result.data, text);
     if (!normalized) {

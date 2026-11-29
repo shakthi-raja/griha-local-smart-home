@@ -112,7 +112,13 @@ function intentFromResult(
   utterance: string,
 ): { actions?: ActionDto[]; rule?: AutomationRuleDto | null; explanation?: ExplainResultDto | null } {
   const data = result.data as
-    | { actions?: ActionDto[]; results?: unknown; explanation?: ExplainResultDto; evidence?: ExplainEvidenceDto }
+    | {
+        actions?: ActionDto[];
+        results?: unknown;
+        explanation?: ExplainResultDto;
+        evidence?: ExplainEvidenceDto;
+        explain_source?: "llm" | "fallback";
+      }
     | undefined;
   const actions = result.action ? (data?.actions ?? [result.action]) : (data?.actions ?? actionsFromResults(data?.results));
   let explanation = data?.explanation ?? null;
@@ -121,7 +127,12 @@ function intentFromResult(
       question: utterance,
       answer: result.reply,
       evidence: data.evidence,
-      source: result.source,
+      source:
+        data?.explain_source === "llm" || data?.explain_source === "fallback"
+          ? data.explain_source
+          : result.source === "llm"
+            ? "llm"
+            : "fallback",
       latency_ms: result.latency_ms,
     };
   }

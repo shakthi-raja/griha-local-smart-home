@@ -53,6 +53,11 @@ const envSchema = z.object({
     .transform((v) => v.toLowerCase() === "true" || v === "1"),
   /** auto = use the LLM with deterministic fallback; llm = LLM only; fallback = deterministic only */
   LLM_MODE: z.enum(["auto", "llm", "fallback"]).default("auto"),
+  /** Instant deterministic handling for simple commands/queries (LLM for complex language) */
+  LLM_FAST_PATH: z
+    .string()
+    .default("true")
+    .transform((v) => v.toLowerCase() === "true" || v === "1"),
   STT_SCRIPT: z.string().default("scripts/stt.sh"),
   TTS_SCRIPT: z.string().default("scripts/tts.sh"),
   VOICE_TIMEOUT_MS: z.coerce.number().int().default(60_000),

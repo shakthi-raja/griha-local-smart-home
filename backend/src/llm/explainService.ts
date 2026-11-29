@@ -289,8 +289,8 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
         system: EXPLAIN_SYSTEM_PROMPT,
         user: `QUESTION: ${question}\n\nFACTS:\n${facts.map((fact) => `- ${fact}`).join("\n")}`,
         schema: explanationSchema,
-        numPredict: 120,
-        timeoutMs: 45_000,
+        numPredict: 100,
+        timeoutMs: 30_000,
       });
       answer = result.data.answer.trim();
       source = "llm";

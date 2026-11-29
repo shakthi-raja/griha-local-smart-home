@@ -90,8 +90,8 @@ export async function parseRuleText(text: string): Promise<RuleParseResult> {
       system: RULE_SYSTEM_PROMPT,
       user: text,
       schema: ruleSchema,
-      numPredict: 400,
-      timeoutMs: 60_000,
+      numPredict: 320,
+      timeoutMs: 40_000,
     });
     const normalized = normalizeRule(result.data);
     if (!normalized) {

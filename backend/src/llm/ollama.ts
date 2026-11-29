@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { config } from "../config";
-import { INTENT_SYSTEM_PROMPT } from "./prompts";
+import { EXPLAIN_SYSTEM_PROMPT } from "./prompts";
 import { logger } from "../logger";
 
 /**
@@ -57,7 +57,10 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
       temperature: options.temperature ?? 0,
       num_predict: options.numPredict ?? 384,
       num_thread: 4,
-      num_ctx: 4096,
+      // The prompts in this project never exceed ~1.5k tokens; a smaller
+      // context is faster to evaluate and uses less RAM.
+      num_ctx: 2048,
+      num_batch: 512,
     },
   };
 
@@ -212,9 +215,12 @@ export async function prewarmLlm(): Promise<void> {
   if (!config.LLM_ENABLED || config.LLM_MODE === "fallback") return;
   try {
     const started = Date.now();
+    // Simple intents use the deterministic fast path, so the LLM is mostly
+    // used for explanations/rules. Pre-warm the explanation system prompt so
+    // the first "why..." question only has to evaluate its facts.
     await ollamaChat({
-      system: INTENT_SYSTEM_PROMPT,
-      user: "turn on light1",
+      system: EXPLAIN_SYSTEM_PROMPT,
+      user: "QUESTION: Why did the light turn on?\n\nFACTS:\n- Action #1: light1 changed OFF to ON at 20:30 because the automation rule matched.",
       json: true,
       numPredict: 24,
       timeoutMs: 180_000,
