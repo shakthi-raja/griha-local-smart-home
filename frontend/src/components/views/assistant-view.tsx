@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import type {
   ActionDto,
@@ -120,7 +120,9 @@ function intentFromResult(
         explain_source?: "llm" | "fallback";
       }
     | undefined;
-  const actions = result.action ? (data?.actions ?? [result.action]) : (data?.actions ?? actionsFromResults(data?.results));
+  // Prefer the per-device outcomes (groups like all_lights return one per
+  // device); fall back to the single action record if that is all we have.
+  const actions = data?.actions ?? actionsFromResults(data?.results) ?? (result.action ? [result.action] : undefined);
   let explanation = data?.explanation ?? null;
   if (!explanation && data?.evidence) {
     explanation = {
@@ -276,6 +278,59 @@ export function AssistantView() {
   useEffect(() => {
     scrollToBottom();
   }, [messages, thinking, scrollToBottom]);
+
+  /* Command cards start as PENDING (the device ack arrives shortly after the
+     assistant reply) — poll until every card reaches a terminal state. */
+  const pendingActionIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const message of messages) {
+      for (const action of message.actions ?? []) {
+        if (action.execution_status === "PENDING" && action.action_id > 0) ids.add(action.action_id);
+      }
+    }
+    return [...ids].sort((a, b) => a - b);
+  }, [messages]);
+  const pendingKey = pendingActionIds.join(",");
+
+  useEffect(() => {
+    if (pendingActionIds.length === 0) return;
+    let cancelled = false;
+    let attempts = 0;
+    const poll = async () => {
+      attempts += 1;
+      const results = await Promise.all(
+        pendingActionIds.map(async (actionId) => {
+          const outcome = await api.action(actionId);
+          return outcome.data ?? null;
+        }),
+      );
+      if (cancelled) return;
+      const updates = new Map(
+        results.filter((action): action is ActionDto => action !== null).map((action) => [action.action_id, action]),
+      );
+      if (updates.size > 0) {
+        setMessages((previous) =>
+          previous.map((message) =>
+            message.actions
+              ? {
+                  ...message,
+                  actions: message.actions.map((action) => updates.get(action.action_id) ?? action),
+                }
+              : message,
+          ),
+        );
+      }
+      if (attempts >= 30) window.clearInterval(timer);
+    };
+    const timer = window.setInterval(() => void poll(), 1_000);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // Re-run only when the set of still-pending action ids changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingKey]);
 
   useEffect(() => {
     if (!thinking) {

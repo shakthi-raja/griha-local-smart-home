@@ -291,6 +291,19 @@ export const api = {
     );
   },
 
+  async action(actionId: number): Promise<Fetched<ActionDto>> {
+    return withFallback(
+      async () => {
+        const detail = await http<{ action: ActionDto }>(`/api/actions/${actionId}`);
+        return detail.action;
+      },
+      () => {
+        const found = mockActions(50).find((action) => action.action_id === actionId);
+        return found ?? mockActions(1)[0]!;
+      },
+    );
+  },
+
   actions(limit = 20): Promise<Fetched<ActionDto[]>> {
     return withFallback(
       async () => asList(await http<ActionDto[] | ListResponse<ActionDto>>(`/api/actions?limit=${limit}`)),
