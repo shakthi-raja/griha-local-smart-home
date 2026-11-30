@@ -174,7 +174,6 @@ async function main(): Promise<void> {
         humidity: 61,
         brightness: 42,
         occupancy: true,
-        distance_cm: 180,
       }),
       { qos: 1, retain: false },
     );

@@ -71,7 +71,6 @@ const sensorState = {
   humidity: 62.0,
   brightness: 320,
   occupancy: false,
-  distance_cm: 190.0,
 };
 let motionWindowEndsAt = 0;
 const occupancyChangeAt = { value: Date.now() + 45_000 };
@@ -82,7 +81,6 @@ function stepSensors(): void {
     sensorState.humidity = 60.0;
     sensorState.brightness = 450;
     sensorState.occupancy = false;
-    sensorState.distance_cm = 200.0;
     return;
   }
   const now = Date.now();
@@ -109,13 +107,6 @@ function stepSensors(): void {
   if (motionWindowEndsAt > 0 && now > motionWindowEndsAt) {
     motionWindowEndsAt = 0;
   }
-  sensorState.distance_cm = clamp(
-    sensorState.occupancy
-      ? sensorState.distance_cm + (Math.random() - 0.5) * 8
-      : 220 + Math.random() * 60,
-    30,
-    400,
-  );
 }
 
 function publishSensorSnapshot(sensor: MqttClient): void {
@@ -126,7 +117,6 @@ function publishSensorSnapshot(sensor: MqttClient): void {
     humidity: round1(sensorState.humidity),
     brightness: sensorState.brightness,
     occupancy: sensorState.occupancy,
-    distance_cm: round1(sensorState.distance_cm),
   };
   sensor.publish(topics.sensorsState, JSON.stringify(payload), { qos: 1, retain: true });
 }
@@ -212,41 +202,44 @@ const controlClient = enableControl
 
 if (controlClient) {
   const control = controlClient;
+  // Register the message handler exactly once: MQTT reconnects (e.g. after a
+  // broker restart) fire "connect" again, and registering inside that handler
+  // would stack up duplicate handlers and double-ack every command.
+  control.on("message", (topic, raw) => {
+    const parsed = parseTopic(topic, config.ROOM);
+    if (parsed.kind !== "deviceSet") return;
+    let command: DeviceCommand;
+    try {
+      command = JSON.parse(raw.toString()) as DeviceCommand;
+    } catch {
+      log("invalid command JSON", raw.toString());
+      return;
+    }
+    const { command_id: commandId, device, state } = command;
+    if (!isDeviceName(device) || !isDeviceState(state)) {
+      log("invalid command", command);
+      return;
+    }
+    // Simulate relay switching latency.
+    setTimeout(() => {
+      deviceStates[device] = state;
+      publishDeviceState(control, device, commandId);
+      const ack: DeviceAck = {
+        command_id: commandId,
+        device,
+        status: "OK",
+        state,
+        error: null,
+        ts: new Date().toISOString(),
+      };
+      control.publish(topics.deviceAck(device), JSON.stringify(ack), { qos: 1, retain: false });
+      log(`acked ${device} -> ${state}`);
+    }, 60 + Math.floor(Math.random() * 80));
+  });
+
   control.on("connect", () => {
     control.subscribe(topics.deviceSet("+"), { qos: 1 });
     for (const device of DEVICE_NAMES) publishDeviceState(control, device, undefined, true);
-
-    control.on("message", (topic, raw) => {
-      const parsed = parseTopic(topic, config.ROOM);
-      if (parsed.kind !== "deviceSet") return;
-      let command: DeviceCommand;
-      try {
-        command = JSON.parse(raw.toString()) as DeviceCommand;
-      } catch {
-        log("invalid command JSON", raw.toString());
-        return;
-      }
-      const { command_id: commandId, device, state } = command;
-      if (!isDeviceName(device) || !isDeviceState(state)) {
-        log("invalid command", command);
-        return;
-      }
-      // Simulate relay switching latency.
-      setTimeout(() => {
-        deviceStates[device] = state;
-        publishDeviceState(control, device, commandId);
-        const ack: DeviceAck = {
-          command_id: commandId,
-          device,
-          status: "OK",
-          state,
-          error: null,
-          ts: new Date().toISOString(),
-        };
-        control.publish(topics.deviceAck(device), JSON.stringify(ack), { qos: 1, retain: false });
-        log(`acked ${device} -> ${state}`);
-      }, 60 + Math.floor(Math.random() * 80));
-    });
   });
 }
 

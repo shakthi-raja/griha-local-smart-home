@@ -118,12 +118,10 @@ function describeSnapshotValues(snapshot: Record<string, unknown> | null): strin
   const temperature = number(snapshot.temperature);
   const humidity = number(snapshot.humidity);
   const brightness = number(snapshot.brightness);
-  const distance = number(snapshot.distance_cm);
   const occupancy = typeof snapshot.occupancy === "boolean" ? snapshot.occupancy : null;
   if (temperature !== null) parts.push(`${temperature} degrees Celsius`);
   if (humidity !== null) parts.push(`${humidity} percent humidity`);
-  if (brightness !== null) parts.push(`${brightness} lux`);
-  if (distance !== null) parts.push(`${distance} centimetres distance`);
+  if (brightness !== null) parts.push(`${brightness} raw brightness ADC`);
   if (occupancy !== null) parts.push(occupancy ? "occupancy detected" : "no occupancy");
   return parts.join(", ");
 }

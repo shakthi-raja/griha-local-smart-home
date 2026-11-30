@@ -181,6 +181,46 @@ async function deviceStates(): Promise<Record<string, { state: string; online: b
   return map;
 }
 
+interface RuleSummary {
+  rule_id: number;
+  rule_name: string;
+  is_active: boolean;
+}
+
+/**
+ * Pause every active automation rule for the duration of the run.
+ *
+ * Without this, background rules can legitimately fire inside a measurement
+ * window (the seeded "lights off when the room has been empty for 60s" rule is
+ * the usual suspect) and make a state assertion look like a regression. The
+ * resilience scenarios below own all device state changes; rules are restored
+ * in cleanup.
+ */
+async function pauseActiveRules(): Promise<number[]> {
+  const result = await api<{ items: RuleSummary[] }>("/api/automations");
+  const paused: number[] = [];
+  for (const rule of result.body.items ?? []) {
+    if (!rule.is_active) continue;
+    const updated = await api(`/api/automations/${rule.rule_id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_active: false }),
+    });
+    if (updated.status === 200) paused.push(rule.rule_id);
+    else bad(`could not pause rule #${rule.rule_id}: ${JSON.stringify(updated.body)}`);
+  }
+  return paused;
+}
+
+async function resumeRules(ruleIds: number[]): Promise<void> {
+  for (const ruleId of ruleIds) {
+    const updated = await api(`/api/automations/${ruleId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_active: true }),
+    });
+    if (updated.status !== 200) bad(`could not restore rule #${ruleId}`);
+  }
+}
+
 async function main(): Promise<void> {
   console.log(`\n=== Phase 8 resilience test (${BASE}) ===\n`);
 
@@ -189,16 +229,34 @@ async function main(): Promise<void> {
   else bad(`backend not healthy at start: ${JSON.stringify(health.body)}`);
 
   let simulator: SimulatorHandle | null = null;
+  let pausedRules: number[] = [];
 
   try {
+    // Isolate the run from background automation: rules may legitimately fire
+    // during a scenario and change device state mid-measurement.
+    pausedRules = await pauseActiveRules();
+    if (pausedRules.length > 0) ok(`paused ${pausedRules.length} automation rule(s) for test isolation`);
+
     // ------------------------------------------------------------------
     // 1. MQTT broker restart -> backend reconnects, retained state intact
     console.log("\n1) MQTT broker restart");
     simulator = startSimulator();
-    await sleep(2500);
+    const onlineBefore = await waitFor(
+      "simulator online",
+      async () => {
+        const states = await deviceStates();
+        return Object.keys(states).length === 4 && Object.values(states).every((item) => item.online)
+          ? states
+          : null;
+      },
+      15_000,
+      500,
+    );
+    if (onlineBefore) ok("simulator online, 4 devices known");
+    else bad(`devices before restart: ${JSON.stringify(await deviceStates())}`);
+    // Let the retained boot-state publishes land before sampling the baseline.
+    await sleep(1200);
     const before = await deviceStates();
-    if (Object.keys(before).length === 4) ok("simulator online, 4 devices known");
-    else bad(`devices before restart: ${JSON.stringify(before)}`);
 
     const restart = docker(["compose", "restart", "mosquitto"]);
     if (restart.ok) ok("mosquitto restarted");
@@ -399,6 +457,8 @@ async function main(): Promise<void> {
     await api("/api/system/overrides", { method: "DELETE" });
     await api("/api/devices/all_lights/commands", { method: "POST", body: JSON.stringify({ state: "OFF" }) });
     await api("/api/devices/fan/commands", { method: "POST", body: JSON.stringify({ state: "OFF" }) });
+    await resumeRules(pausedRules);
+    if (pausedRules.length > 0) ok(`restored ${pausedRules.length} automation rule(s)`);
     const leftovers = spawnSync("pgrep", ["-f", "src/tools/simulator.ts"], { encoding: "utf8" });
     if ((leftovers.stdout ?? "").trim().length > 0) bad("simulator process left running after cleanup");
   }
