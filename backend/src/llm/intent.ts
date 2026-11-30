@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { config } from "../config";
 import { logger } from "../logger";
-import type { IntentKind, SensorType } from "@smarthome/shared";
+import type { DeviceName, DeviceState, IntentKind, SensorType } from "@smarthome/shared";
 import {
   detectPeriod,
   detectSensor,
@@ -16,23 +16,35 @@ import { INTENT_SYSTEM_PROMPT } from "./prompts";
 const intentSchema = z.object({
   intent: z.enum([
     "DEVICE_CONTROL",
+    "MULTI_CONTROL",
+    "TOGGLE",
+    "TIMED_ACTION",
     "TIMED_EFFECT",
+    "ROOM_STATUS",
+    "DEVICE_STATUS",
+    "SCENE",
+    "CANCEL_EFFECT",
+    "HELP",
+    "CREATE_AUTOMATION",
     "QUERY_SENSOR",
     "QUERY_HISTORY",
     "EXPLAIN_ACTION",
-    "CREATE_AUTOMATION",
     "UNKNOWN",
   ]),
   confidence: z.number().min(0).max(1).optional(),
   device: z.string().optional(),
+  targets: z.array(z.string()).max(8).optional(),
   state: z.enum(["ON", "OFF"]).optional(),
   sensor: z.enum(["temperature", "humidity", "brightness", "occupancy", "distance"]).optional(),
   period: z.string().optional(),
-  effect_mode: z.enum(["blink"]).optional(),
+  effect_mode: z.enum(["blink", "auto_off", "delayed"]).optional(),
   cycles: z.number().int().min(1).max(20).optional(),
   on_ms: z.number().int().min(250).max(10_000).optional(),
   off_ms: z.number().int().min(250).max(10_000).optional(),
-  restore: z.boolean().optional(),
+  delay_ms: z.number().int().min(1000).max(300_000).optional(),
+  initial_state: z.enum(["ON", "OFF"]).optional(),
+  final_state: z.enum(["ON", "OFF"]).optional(),
+  scene: z.enum(["all_off", "all_on"]).optional(),
   reply: z.string().max(400).optional(),
 });
 
@@ -41,21 +53,28 @@ type RawIntent = z.infer<typeof intentSchema>;
 const SENSORS: readonly SensorType[] = ["temperature", "humidity", "brightness", "occupancy", "distance"];
 const PERIODS = new Set(["now", "today", "yesterday", "last_hour", "last_24_hours", "last_7_days"]);
 
+export interface ParsedIntent {
+  intent: IntentKind;
+  confidence: number;
+  device?: string;
+  devices?: string[];
+  state?: DeviceState;
+  sensor?: SensorType;
+  period?: string;
+  effect_mode?: "blink" | "auto_off" | "delayed";
+  cycles?: number;
+  on_ms?: number;
+  off_ms?: number;
+  delay_ms?: number;
+  initial_state?: DeviceState;
+  final_state?: DeviceState;
+  restore?: boolean;
+  scene?: "all_off" | "all_on";
+  reply?: string;
+}
+
 export interface IntentParseResult {
-  parsed: {
-    intent: IntentKind;
-    confidence: number;
-    device?: string;
-    state?: "ON" | "OFF";
-    sensor?: SensorType;
-    period?: string;
-    effect_mode?: "blink";
-    cycles?: number;
-    on_ms?: number;
-    off_ms?: number;
-    restore?: boolean;
-    reply?: string;
-  };
+  parsed: ParsedIntent;
   source: "llm" | "fallback" | "fast";
   latencyMs: number;
 }
@@ -65,8 +84,19 @@ function clampConfidence(value: number | undefined, fallback: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
+function normalizeTargets(raw: RawIntent, text: string): string[] {
+  const source = raw.targets && raw.targets.length > 0 ? raw.targets : [];
+  const values = source.length > 0 ? source : [raw.device ?? "", text];
+  const targets: string[] = [];
+  for (const value of values) {
+    const normalized = value ? (normalizeDevice(value) ?? undefined) : undefined;
+    if (normalized && !targets.includes(normalized)) targets.push(normalized);
+  }
+  return targets;
+}
+
 /** Cross-check and normalise a raw LLM intent against the utterance. */
-function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parsed"] | null {
+function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
   const device = (raw.device ? normalizeDevice(raw.device) : undefined) ?? normalizeDevice(text);
   const state = raw.state ?? normalizeState(text);
   const sensor = raw.sensor ?? detectSensor(text);
@@ -77,9 +107,57 @@ function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parse
     case "DEVICE_CONTROL":
       if (!device || !state) return null;
       return { intent: "DEVICE_CONTROL", confidence, device, state, reply: raw.reply };
+
+    case "MULTI_CONTROL": {
+      if (!state) return null;
+      const targets = normalizeTargets(raw, text);
+      if (targets.length === 0) return null;
+      if (targets.length === 1) {
+        return { intent: "DEVICE_CONTROL", confidence, device: targets[0], state, reply: raw.reply };
+      }
+      return { intent: "MULTI_CONTROL", confidence, devices: targets, state, reply: raw.reply };
+    }
+
+    case "TOGGLE": {
+      const target = device ?? normalizeTargets(raw, text)[0];
+      if (!target) return null;
+      return { intent: "TOGGLE", confidence, device: target, reply: raw.reply };
+    }
+
+    case "TIMED_ACTION": {
+      const target = device ?? normalizeTargets(raw, text)[0];
+      const delayMs = raw.delay_ms;
+      if (!target || delayMs === undefined) return null;
+      const finalState: DeviceState | undefined = raw.final_state ?? (state === "ON" ? "OFF" : state);
+      if (!finalState) return null;
+      return {
+        intent: "TIMED_ACTION",
+        confidence,
+        device: target,
+        delay_ms: Math.min(300_000, Math.max(1000, Math.round(delayMs))),
+        initial_state: raw.initial_state,
+        final_state: finalState,
+        reply: raw.reply,
+      };
+    }
+
     case "TIMED_EFFECT": {
       const mode = raw.effect_mode ?? "blink";
-      if (mode !== "blink") return null;
+      if (mode !== "blink") {
+        // auto_off/delayed from the LLM is still a timed action.
+        if (raw.delay_ms !== undefined) {
+          return {
+            intent: "TIMED_ACTION",
+            confidence,
+            device: device ?? "all_lights",
+            delay_ms: raw.delay_ms,
+            initial_state: raw.initial_state,
+            final_state: raw.final_state ?? "OFF",
+            reply: raw.reply,
+          };
+        }
+        return null;
+      }
       const allLights = /\ball\s+(?:the\s+)?lights?\b/i.test(text) || /\bthe\s+lights\b/i.test(text);
       return {
         intent: "TIMED_EFFECT",
@@ -89,10 +167,25 @@ function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parse
         cycles: raw.cycles ?? 3,
         on_ms: raw.on_ms ?? 1000,
         off_ms: raw.off_ms ?? 1000,
-        restore: raw.restore ?? true,
+        restore: true,
         reply: raw.reply,
       };
     }
+
+    case "ROOM_STATUS":
+      return { intent: "ROOM_STATUS", confidence, reply: raw.reply };
+    case "DEVICE_STATUS": {
+      if (!device) return { intent: "ROOM_STATUS", confidence, reply: raw.reply };
+      return { intent: "DEVICE_STATUS", confidence, device, reply: raw.reply };
+    }
+    case "SCENE":
+      if (raw.scene !== "all_off" && raw.scene !== "all_on") return null;
+      return { intent: "SCENE", confidence, scene: raw.scene, reply: raw.reply };
+    case "CANCEL_EFFECT":
+      return { intent: "CANCEL_EFFECT", confidence, reply: raw.reply };
+    case "HELP":
+      return { intent: "HELP", confidence, reply: raw.reply };
+
     case "QUERY_SENSOR":
       if (!sensor || !SENSORS.includes(sensor)) return null;
       return { intent: "QUERY_SENSOR", confidence, sensor, reply: raw.reply };
@@ -109,7 +202,7 @@ function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parse
         confidence,
         reply:
           raw.reply ??
-          "I can switch the lights or fan, read the sensors, create automations, or explain why something happened.",
+          "I can switch or toggle devices, read sensors and room status, turn things on then off after a delay, blink lights, create automations, explain decisions, and cancel timers.",
       };
   }
 }
@@ -117,26 +210,35 @@ function normalizeIntent(raw: RawIntent, text: string): IntentParseResult["parse
 const EXPLAIN_PATTERN = /^(?:why|how come|explain|what caused|what made)\b|\bwhy (?:did|was|is)\b/i;
 
 /**
- * Simple, unambiguous utterances (turn on/off a device, read a sensor, ask for
- * recent activity, blink effect) are handled instantly by the deterministic
- * parser. The LLM is kept for natural-language rules, explanations and
- * anything ambiguous - which is where it actually adds value.
+ * Unambiguous utterances are handled instantly by the deterministic parser.
+ * The LLM is kept for natural-language rules, explanations and anything
+ * ambiguous — which is where it actually adds value.
  */
-function isFastPathCandidate(parsed: IntentParseResult["parsed"], text: string): boolean {
+function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
   if (!config.LLM_FAST_PATH) return false;
-  if (text.length > 140) return false;
+  if (text.length > 160) return false;
   switch (parsed.intent) {
     case "DEVICE_CONTROL":
       return Boolean(parsed.device && parsed.state);
+    case "MULTI_CONTROL":
+      return Boolean(parsed.devices?.length && parsed.state);
+    case "TOGGLE":
+      return Boolean(parsed.device);
+    case "TIMED_ACTION":
+      return Boolean(parsed.delay_ms && parsed.final_state);
+    case "TIMED_EFFECT":
+      return Boolean(parsed.effect_mode);
+    case "ROOM_STATUS":
+    case "DEVICE_STATUS":
+    case "SCENE":
+    case "CANCEL_EFFECT":
+    case "HELP":
+      return true;
     case "QUERY_SENSOR":
       return Boolean(parsed.sensor);
     case "QUERY_HISTORY":
       return Boolean(parsed.period);
-    case "TIMED_EFFECT":
-      return Boolean(parsed.effect_mode);
     case "CREATE_AUTOMATION":
-      // Only skip the LLM when the deterministic rule parser fully understands
-      // the sentence (common phrasings: motion + dark, temperature, humidity...).
       return parseRuleFallback(text) !== null;
     default:
       return false;
@@ -145,7 +247,7 @@ function isFastPathCandidate(parsed: IntentParseResult["parsed"], text: string):
 
 export async function parseUserIntent(text: string): Promise<IntentParseResult> {
   const fallback: IntentParseResult = {
-    parsed: parseIntentFallback(text),
+    parsed: parseIntentFallback(text) as ParsedIntent,
     source: "fallback",
     latencyMs: 0,
   };
@@ -155,8 +257,7 @@ export async function parseUserIntent(text: string): Promise<IntentParseResult> 
   }
 
   // "Why did X happen?" is unambiguous: skip the intent LLM call and let the
-  // explainability service do the one LLM call it needs. Saves ~5 s per voice
-  // question and keeps the spoken round-trip usable.
+  // explainability service do the one LLM call it needs.
   if (EXPLAIN_PATTERN.test(text) && fallback.parsed.intent === "EXPLAIN_ACTION") {
     return fallback;
   }
@@ -168,7 +269,7 @@ export async function parseUserIntent(text: string): Promise<IntentParseResult> 
       system: INTENT_SYSTEM_PROMPT,
       user: text,
       schema: intentSchema,
-      numPredict: 120,
+      numPredict: 130,
       timeoutMs: 25_000,
     });
     const normalized = normalizeIntent(result.data, text);
@@ -178,8 +279,7 @@ export async function parseUserIntent(text: string): Promise<IntentParseResult> 
     }
     return { parsed: normalized, source: "llm", latencyMs: result.latencyMs };
   } catch (err) {
-    if (config.LLM_MODE === "llm") throw err;
-    logger.warn({ err }, "LLM intent parsing failed - using deterministic fallback");
-    return fallback;
+    logger.warn({ err }, "LLM intent parsing failed - using fallback");
+    return { ...fallback, latencyMs: 0 };
   }
 }

@@ -1,7 +1,9 @@
 import {
   isDeviceName,
   type AssistantIntentDto,
+  type DeviceName,
   type DeviceState,
+  type IntentKind,
   type SensorLatestDto,
 } from "@smarthome/shared";
 import { rows } from "../db/mysql";
@@ -9,18 +11,41 @@ import { AppError } from "../errors";
 import { logger } from "../logger";
 import { sendCommand } from "../services/actionService";
 import { automationEngine } from "../services/automationEngine";
+import { deviceStore } from "../services/deviceStore";
+import {
+  cancelActiveEffect,
+  getActiveEffect,
+  startBlinkEffect,
+  startTimedAction,
+} from "../services/effectService";
 import { fetchActionDetail } from "../services/historyService";
 import { createRule } from "../services/ruleService";
-import { startBlinkEffect } from "../services/effectService";
 import { sensorStore } from "../services/sensorStore";
+import { getConversation, rememberConversation } from "../services/conversationService";
 import { explainQuestion } from "./explainService";
-import { parseUserIntent } from "./intent";
+import { parseUserIntent, type ParsedIntent } from "./intent";
 import { describeRule, parseRuleText } from "./ruleParser";
 import { localTime, parseExplicitTimeRange, parsePeriodToRange } from "./timeUtils";
 
 const capitalize = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1);
-const targetLabel = (target: string): string =>
-  target === "all_lights" ? "all the lights" : target;
+const targetLabel = (target: string): string => (target === "all_lights" ? "all the lights" : target);
+
+const DEVICE_LABELS: Record<string, string> = {
+  light1: "ceiling light",
+  light2: "desk lamp",
+  light3: "ambient light",
+  fan: "fan",
+};
+
+const ALL_DEVICES: DeviceName[] = ["light1", "light2", "light3", "fan"];
+
+function friendly(device: string): string {
+  return DEVICE_LABELS[device] ?? targetLabel(device);
+}
+
+function deviceStateText(device: string): string {
+  return `${friendly(device)} is ${deviceStore.get(device)?.state === "ON" ? "on" : "off"}`;
+}
 
 function sensorReply(sensor: string, latest: SensorLatestDto): string {
   const stale = latest.stale ? " The reading is a little old, though." : "";
@@ -29,30 +54,196 @@ function sensorReply(sensor: string, latest: SensorLatestDto): string {
   switch (sensor) {
     case "temperature": {
       const text = valueText(latest.temperature, "degrees Celsius");
-      return text
-        ? `The current room temperature is ${text}.${stale}`
-        : "I don't have a temperature reading yet.";
+      return text ? `The current room temperature is ${text}.${stale}` : "I don't have a temperature reading yet.";
     }
     case "humidity": {
       const text = valueText(latest.humidity, "percent humidity");
       return text ? `The current humidity is ${text}.${stale}` : "I don't have a humidity reading yet.";
     }
     case "brightness": {
-      const text = valueText(latest.brightness, "lux");
-      return text ? `The room brightness is ${text}.${stale}` : "I don't have a brightness reading yet.";
+      const text = valueText(latest.brightness, "ADC raw brightness");
+      return text ? `The raw brightness is ${text}.${stale}` : "I don't have a brightness reading yet.";
     }
     case "occupancy": {
       if (latest.occupancy === null) return "I don't have an occupancy reading yet.";
       return latest.occupancy ? `Yes, someone is in the room.${stale}` : `The room is empty right now.${stale}`;
     }
     case "distance": {
-      const text = valueText(latest.distance_cm, "centimetres away");
-      return text ? `The nearest object is about ${text}.${stale}` : "I don't have a distance reading yet.";
+      return "There is no distance sensor on this hardware — brightness, temperature, humidity and motion are the recorded sensors.";
     }
     default:
-      return "I can report temperature, humidity, brightness, occupancy or distance.";
+      return "I can report temperature, humidity, brightness or occupancy.";
   }
 }
+
+/* --------------------------------------------------------------- room status */
+
+function effectSummary(): string | null {
+  const effect = getActiveEffect();
+  if (!effect) return null;
+  if (effect.mode === "blink") {
+    return `A blink effect is running on ${friendly(effect.target)} (${effect.cycles ?? 0} blinks).`;
+  }
+  const seconds = Math.round((effect.delay_ms ?? 0) / 1000);
+  return `A timer is running: ${friendly(effect.target)} will be ${String(effect.final_state ?? "OFF").toLowerCase()} in about ${seconds} seconds.`;
+}
+
+function roomStatus() {
+  const latest = sensorStore.toDto();
+  const sentences: string[] = [];
+  const sensorParts: string[] = [];
+  if (latest.temperature !== null) sensorParts.push(`${latest.temperature} °C`);
+  if (latest.humidity !== null) sensorParts.push(`${latest.humidity}% humidity`);
+  if (latest.brightness !== null) sensorParts.push(`raw brightness ${latest.brightness} ADC`);
+  if (latest.occupancy !== null) sensorParts.push(latest.occupancy ? "the room is occupied" : "the room is empty");
+  if (sensorParts.length > 0) {
+    sentences.push(`It is ${sensorParts.join(", ")}${latest.stale ? " (readings a little old)" : ""}.`);
+  } else {
+    sentences.push("I don't have any sensor readings yet.");
+  }
+
+  const devices = deviceStore.list();
+  const deviceText = devices.map((device) => `${DEVICE_LABELS[device.device] ?? device.name} ${device.state.toLowerCase()}`).join(", ");
+  sentences.push(`Devices: ${deviceText}.`);
+
+  const off = devices.filter((device) => device.state === "OFF").map((device) => device.device);
+  const on = devices.filter((device) => device.state === "ON").map((device) => device.device);
+  if (on.length === 0) sentences.push("Everything is off right now.");
+  else if (off.length === 0) sentences.push("Everything is on right now.");
+  else sentences.push(`${on.map(friendly).join(" and ")} ${on.length === 1 ? "is" : "are"} on.`);
+
+  const effect = effectSummary();
+  if (effect) sentences.push(effect);
+  return {
+    reply: sentences.join(" "),
+    data: { sensors: latest, devices, active_effect: getActiveEffect() },
+  };
+}
+
+/* ------------------------------------------------------------- command helper */
+
+interface CommandExecution {
+  outcomes: Awaited<ReturnType<typeof sendCommand>>["outcomes"];
+  actions: NonNullable<AssistantIntentDto["action"]>[];
+  deduped: boolean;
+}
+
+async function executeCommands(
+  targets: string[],
+  state: DeviceState,
+  reason: Record<string, unknown>,
+): Promise<CommandExecution> {
+  const outcomes: CommandExecution["outcomes"] = [];
+  for (const target of targets) {
+    const result = await sendCommand({
+      target,
+      state,
+      source: "llm",
+      reasonContext: { requested_via: "assistant", ...reason },
+    });
+    outcomes.push(...result.outcomes);
+  }
+  const actions: NonNullable<AssistantIntentDto["action"]>[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.action_id === undefined || outcome.deduped) continue;
+    const detail = await fetchActionDetail(outcome.action_id);
+    if (detail?.action) actions.push(detail.action);
+  }
+  const deduped = outcomes.length > 0 && outcomes.every((outcome) => outcome.deduped);
+  return { outcomes, actions, deduped };
+}
+
+function rememberTargets(
+  sessionId: string | undefined,
+  intentKind: IntentKind,
+  text: string,
+  targets: DeviceName[],
+): void {
+  rememberConversation(sessionId, {
+    lastDevices: targets,
+    lastIntent: intentKind,
+    lastText: text,
+  });
+}
+
+/* ------------------------------------------------------- follow-up resolution */
+
+function parseDelayFromText(text: string): number | null {
+  const match = /(?:after|in)\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m)\b/.exec(text);
+  if (!match) return null;
+  const amount = Number.parseInt(match[1] ?? "", 10);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = match[2] ?? "s";
+  const ms = unit.startsWith("m") ? amount * 60_000 : amount * 1_000;
+  return Math.min(300_000, Math.max(1_000, ms));
+}
+
+interface FollowUp {
+  parsed: ParsedIntent;
+  source: "fast";
+}
+
+/** Resolve "turn it off", "do that again" etc. using the session memory. */
+function resolveFollowUp(text: string, sessionId: string | undefined, depth: number): FollowUp | { repeat: string } | null {
+  if (depth > 0) return null;
+  const conversation = getConversation(sessionId);
+  if (!conversation) return null;
+
+  const cleaned = text.toLowerCase().trim().replace(/[.!?]+$/g, "");
+  if (
+    /^(?:please\s+)?(?:do (?:that|it) again|repeat (?:that|it)|again)$/.test(cleaned) &&
+    conversation.lastText
+  ) {
+    return { repeat: conversation.lastText };
+  }
+
+  if (!/\b(?:it|that|them|those)\b/.test(cleaned) || conversation.lastDevices.length === 0) return null;
+  const turn = /^(?:please\s+)?(?:turn|switch|put)\s+(?:it|that|them|those)\s+(on|off)\b(.*)$/.exec(cleaned);
+  if (!turn) return null;
+
+  const state: DeviceState = (turn[1] ?? "off").toUpperCase() === "ON" ? "ON" : "OFF";
+  const tail = turn[2] ?? "";
+  const delayMs = parseDelayFromText(tail);
+  const label = conversation.lastDevices.map(friendly).join(" and ");
+  if (delayMs !== null) {
+    const target = conversation.lastDevices.length === 1 ? conversation.lastDevices[0]! : "all_lights";
+    return {
+      parsed: {
+        intent: "TIMED_ACTION",
+        confidence: 0.9,
+        device: target,
+        delay_ms: delayMs,
+        final_state: state,
+        reply: `I'll turn ${label} ${state === "ON" ? "on" : "off"} in ${Math.round(delayMs / 1000)} seconds.`,
+      },
+      source: "fast",
+    };
+  }
+  if (conversation.lastDevices.length === 1) {
+    return {
+      parsed: {
+        intent: "DEVICE_CONTROL",
+        confidence: 0.9,
+        device: conversation.lastDevices[0],
+        state,
+        reply: `Turning ${state === "ON" ? "on" : "off"} ${label}.`,
+      },
+      source: "fast",
+    };
+  }
+  return {
+    parsed: {
+      intent: "MULTI_CONTROL",
+      confidence: 0.9,
+      devices: [...conversation.lastDevices],
+      state,
+      reply: `Turning ${state === "ON" ? "on" : "off"} ${label}.`,
+    },
+    source: "fast",
+  };
+}
+
+/* ------------------------------------------------------------- activity summary */
 
 interface ActivitySummary {
   reply: string;
@@ -170,17 +361,50 @@ export async function createAutomationFromText(text: string): Promise<Automation
   };
 }
 
-export async function handleAssistantUtterance(rawText: string): Promise<AssistantIntentDto> {
+const HELP_REPLY =
+  "I can switch or toggle the lights and fan, turn something on and off after a delay, blink lights, " +
+  "read the sensors or the whole room status, create automations, explain why something happened, " +
+  "run scenes like \"good night\", and cancel timers. Just ask in plain language — for example " +
+  "\"turn on the desk lamp and turn it off after 10 seconds\".";
+
+export async function handleAssistantUtterance(
+  rawText: string,
+  sessionId?: string,
+  depth = 0,
+): Promise<AssistantIntentDto> {
   const started = Date.now();
   const text = rawText.trim().slice(0, 500);
   if (text.length === 0) throw AppError.badRequest("text must not be empty");
 
-  const { parsed, source, latencyMs: parseLatency } = await parseUserIntent(text);
+  const followUp = resolveFollowUp(text, sessionId, depth);
+  if (followUp && "repeat" in followUp) {
+    const repeated = await handleAssistantUtterance(followUp.repeat, sessionId, depth + 1);
+    return { ...repeated, latency_ms: Date.now() - started };
+  }
+
+  const parsedResult = followUp ?? (await parseUserIntent(text));
+  const { parsed, source } = parsedResult;
+  const parseLatency = "latencyMs" in parsedResult ? parsedResult.latencyMs : 0;
   const intent: AssistantIntentDto = {
     intent: parsed.intent,
     confidence: parsed.confidence,
     reply: "",
     source,
+  };
+
+  const conversation = getConversation(sessionId);
+  const rememberedTargets = (): DeviceName[] => {
+    if (parsed.intent === "DEVICE_CONTROL" || parsed.intent === "TOGGLE" || parsed.intent === "TIMED_ACTION") {
+      return parsed.device && isDeviceName(parsed.device) ? [parsed.device] : (conversation?.lastDevices ?? []);
+    }
+    if (parsed.intent === "MULTI_CONTROL") {
+      return (parsed.devices ?? []).filter((device): device is DeviceName => isDeviceName(device));
+    }
+    if (parsed.intent === "TIMED_EFFECT") {
+      return parsed.device && isDeviceName(parsed.device) ? [parsed.device] : ["light1", "light2", "light3"];
+    }
+    if (parsed.intent === "SCENE") return [...ALL_DEVICES];
+    return conversation?.lastDevices ?? [];
   };
 
   try {
@@ -190,19 +414,65 @@ export async function handleAssistantUtterance(rawText: string): Promise<Assista
           throw AppError.unprocessable("I couldn't work out which device or state you meant.");
         }
         const state = parsed.state as DeviceState;
-        const { outcomes } = await sendCommand({ target: parsed.device, state, source: "llm" });
-        const executed = outcomes.filter((outcome) => !outcome.deduped && outcome.status !== "ERROR");
-        const allDeduped = outcomes.length > 0 && outcomes.every((outcome) => outcome.deduped);
+        const execution = await executeCommands([parsed.device], state, { intent: "DEVICE_CONTROL" });
         intent.device = isDeviceName(parsed.device) ? parsed.device : "all_lights";
         intent.state = state;
-        intent.reply = allDeduped
+        intent.reply = execution.deduped
           ? `${capitalize(targetLabel(parsed.device))} is already ${state.toLowerCase()}.`
           : `Turning ${state === "ON" ? "on" : "off"} ${targetLabel(parsed.device)}.`;
-        if (executed[0]?.action_id !== undefined) {
-          const detail = await fetchActionDetail(executed[0].action_id);
-          intent.action = detail?.action ?? null;
+        intent.action = execution.actions[0] ?? null;
+        intent.data = { results: execution.outcomes, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "MULTI_CONTROL": {
+        if (!parsed.devices || parsed.devices.length === 0 || !parsed.state) {
+          throw AppError.unprocessable("I couldn't work out which devices or state you meant.");
         }
-        intent.data = { results: outcomes, parse_latency_ms: parseLatency };
+        const state = parsed.state as DeviceState;
+        // all_lights already covers the individual lights; drop duplicates.
+        const targets = parsed.devices.includes("all_lights")
+          ? parsed.devices.filter((device) => device === "all_lights" || device === "fan")
+          : parsed.devices;
+        const execution = await executeCommands(targets, state, { intent: "MULTI_CONTROL" });
+        intent.state = state;
+        intent.devices = targets.filter((device): device is DeviceName => isDeviceName(device));
+        intent.reply = `Turning ${state === "ON" ? "on" : "off"} ${targets.map(friendly).join(" and ")}.`;
+        intent.action = execution.actions[0] ?? null;
+        intent.data = { results: execution.outcomes, actions: execution.actions, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "TOGGLE": {
+        const target = parsed.device ?? conversation?.lastDevices[0];
+        if (!target) throw AppError.unprocessable("Tell me which device to toggle.");
+        const current = deviceStore.get(target)?.state ?? "OFF";
+        const state: DeviceState = current === "ON" ? "OFF" : "ON";
+        const execution = await executeCommands([target], state, { intent: "TOGGLE" });
+        intent.device = isDeviceName(target) ? target : "all_lights";
+        intent.state = state;
+        intent.reply = `Toggling ${targetLabel(target)} ${state === "ON" ? "on" : "off"}.`;
+        intent.action = execution.actions[0] ?? null;
+        intent.data = { results: execution.outcomes, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "TIMED_ACTION": {
+        const target = parsed.device ?? conversation?.lastDevices[0] ?? "all_lights";
+        const delayMs = parsed.delay_ms;
+        if (!delayMs) throw AppError.unprocessable("How long should the delay be?");
+        const finalState = parsed.final_state ?? "OFF";
+        const effect = await startTimedAction({
+          target,
+          delay_ms: delayMs,
+          initial_state: parsed.initial_state ?? null,
+          final_state: finalState,
+          source: "llm",
+        });
+        intent.effect = effect;
+        intent.device = isDeviceName(target) ? target : "all_lights";
+        intent.reply = parsed.reply ?? `Setting a timer for ${targetLabel(target)}.`;
+        intent.data = { effect_id: effect.effect_id, parse_latency_ms: parseLatency };
         break;
       }
 
@@ -223,8 +493,72 @@ export async function handleAssistantUtterance(rawText: string): Promise<Assista
               ? effect.target
               : undefined;
         const label = effect.target === "all_lights" ? "all the lights" : effect.target;
-        intent.reply = `Blinking ${label} ${effect.cycles} time${effect.cycles === 1 ? "" : "s"} (${effect.on_ms / 1000}s on / ${effect.off_ms / 1000}s off). I will restore the previous state afterwards.`;
+        intent.reply = `Blinking ${label} ${effect.cycles ?? 0} time${effect.cycles === 1 ? "" : "s"} (${
+          (effect.on_ms ?? 0) / 1000
+        }s on / ${(effect.off_ms ?? 0) / 1000}s off). I will restore the previous state afterwards.`;
         intent.data = { effect_id: effect.effect_id, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "ROOM_STATUS": {
+        const status = roomStatus();
+        intent.reply = status.reply;
+        intent.data = { ...status.data, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "DEVICE_STATUS": {
+        const target = parsed.device ?? conversation?.lastDevices[0];
+        if (!target) {
+          const status = roomStatus();
+          intent.reply = status.reply;
+          intent.data = { ...status.data, parse_latency_ms: parseLatency };
+          break;
+        }
+        const entry = deviceStore.get(target);
+        intent.device = isDeviceName(target) ? target : "all_lights";
+        intent.state = entry?.state ?? "OFF";
+        intent.reply = `${capitalize(targetLabel(target))} is ${
+          entry?.state === "ON" ? "on" : "off"
+        }${entry && !entry.online ? " (offline - last known state)" : ""}.`;
+        intent.data = { device: target, state: entry?.state ?? null, online: entry?.online ?? false, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "SCENE": {
+        const scene = parsed.scene ?? "all_off";
+        const state: DeviceState = scene === "all_on" ? "ON" : "OFF";
+        const execution = await executeCommands(["all_lights", "fan"], state, { intent: "SCENE", scene });
+        intent.state = state;
+        intent.devices = [...ALL_DEVICES];
+        intent.reply =
+          scene === "all_on"
+            ? "Turning everything on."
+            : /good\s*night|night|bed|sleep/i.test(text)
+              ? "Good night — turning everything off."
+              : "Turning everything off.";
+        intent.action = execution.actions[0] ?? null;
+        intent.data = { scene, results: execution.outcomes, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "CANCEL_EFFECT": {
+        const { cancelled, effect } = cancelActiveEffect();
+        // finalisation runs asynchronously (restore/logging); give it a moment so
+        // an immediately following timer does not hit EFFECT_BUSY.
+        for (let attempt = 0; attempt < 20 && getActiveEffect() !== null; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        intent.reply = cancelled
+          ? `Cancelled the ${effect?.mode === "blink" ? "blink effect" : "timer"} on ${friendly(effect?.target ?? "")}.`
+          : "There is no timer or blink effect running.";
+        intent.data = { cancelled, effect, parse_latency_ms: parseLatency };
+        break;
+      }
+
+      case "HELP": {
+        intent.reply = HELP_REPLY;
+        intent.data = { parse_latency_ms: parseLatency };
         break;
       }
 
@@ -266,7 +600,7 @@ export async function handleAssistantUtterance(rawText: string): Promise<Assista
       default:
         intent.reply =
           parsed.reply ??
-          "I can switch the lights or fan, read the sensors, create automations, or explain why something happened.";
+          "I can switch or toggle devices, read sensors and room status, run timers, blink lights, create automations and explain decisions. Try asking again in a slightly different way.";
         break;
     }
   } catch (err) {
@@ -276,6 +610,11 @@ export async function handleAssistantUtterance(rawText: string): Promise<Assista
       "I understood you but could not complete that action right now.",
       "ASSISTANT_FAILED",
     );
+  }
+
+  const rememberable = !["UNKNOWN", "HELP", "CANCEL_EFFECT"].includes(parsed.intent);
+  if (rememberable) {
+    rememberTargets(sessionId, parsed.intent, text, rememberedTargets());
   }
 
   intent.latency_ms = Date.now() - started;

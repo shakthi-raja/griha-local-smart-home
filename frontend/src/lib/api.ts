@@ -411,14 +411,14 @@ export const api = {
     );
   },
 
-  async assistant(text: string): Promise<Fetched<AssistantIntentDto>> {
+  async assistant(text: string, sessionId?: string): Promise<Fetched<AssistantIntentDto>> {
     return withFallback(
       () =>
         http<AssistantIntentDto>(
           "/api/assistant/intent",
           {
             method: "POST",
-            body: JSON.stringify({ text }),
+            body: JSON.stringify({ text, ...(sessionId ? { session_id: sessionId } : {}) }),
           },
           AI_TIMEOUT_MS,
         ),

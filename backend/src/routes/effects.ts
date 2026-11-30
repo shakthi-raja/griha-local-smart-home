@@ -6,6 +6,7 @@ import {
   getActiveEffect,
   getEffect,
   startBlinkEffect,
+  startTimedAction,
 } from "../services/effectService";
 import { parseWith } from "./util";
 
@@ -18,11 +19,33 @@ const blinkSchema = z.object({
   source: z.enum(["llm", "manual"]).optional(),
 });
 
+const timedActionSchema = z.object({
+  device: z.string().optional(),
+  delay_ms: z.number().int(),
+  initial_state: z.enum(["ON", "OFF"]).nullable().optional(),
+  final_state: z.enum(["ON", "OFF"]),
+  source: z.enum(["llm", "manual"]).optional(),
+});
+
 export async function effectRoutes(app: FastifyInstance): Promise<void> {
   /** Start a bounded blink effect on one device or a group. */
   app.post("/effects/blink", async (request, reply) => {
     const body = parseWith(blinkSchema, request.body ?? {});
     const effect = await startBlinkEffect(body);
+    reply.code(202);
+    return effect;
+  });
+
+  /** "Turn the light on now, off after 10 seconds" / "turn the fan off in 2 minutes". */
+  app.post("/effects/timed", async (request, reply) => {
+    const body = parseWith(timedActionSchema, request.body ?? {});
+    const effect = await startTimedAction({
+      target: body.device ?? "all_lights",
+      delay_ms: body.delay_ms,
+      initial_state: body.initial_state ?? null,
+      final_state: body.final_state,
+      source: body.source,
+    });
     reply.code(202);
     return effect;
   });

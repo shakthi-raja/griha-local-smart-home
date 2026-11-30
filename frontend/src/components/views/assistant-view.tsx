@@ -54,6 +54,14 @@ const INTENT_LABEL: Record<IntentKind, string> = {
   QUERY_HISTORY: "History",
   EXPLAIN_ACTION: "Explanation",
   TIMED_EFFECT: "Timed effect",
+  TIMED_ACTION: "Timer",
+  MULTI_CONTROL: "Multi-device",
+  TOGGLE: "Toggle",
+  ROOM_STATUS: "Room status",
+  DEVICE_STATUS: "Device status",
+  SCENE: "Scene",
+  CANCEL_EFFECT: "Cancel timer",
+  HELP: "Help",
   UNKNOWN: "General",
 };
 
@@ -149,6 +157,24 @@ function ModeBadge({ source }: { source: Source | undefined }) {
       {source === "live" ? "live server" : "demo reply"}
     </span>
   );
+}
+
+const SESSION_KEY = "griha.assistant.session";
+
+function assistantSessionId(): string {
+  try {
+    let id = window.sessionStorage.getItem(SESSION_KEY);
+    if (!id) {
+      id =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `session-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
+      window.sessionStorage.setItem(SESSION_KEY, id);
+    }
+    return id;
+  } catch {
+    return "default-session";
+  }
 }
 
 export function AssistantView() {
@@ -355,7 +381,7 @@ export function AssistantView() {
       setAudioFailed(false);
       setThinking(true);
       try {
-        const result = await api.assistant(text);
+        const result = await api.assistant(text, assistantSessionId());
         const intent = result.data;
         setMessages((previous) => [
           ...previous,

@@ -210,11 +210,19 @@ export interface AssistantBody {
 
 export type IntentKind =
   | "DEVICE_CONTROL"
+  | "MULTI_CONTROL"
+  | "TOGGLE"
+  | "TIMED_ACTION"
+  | "TIMED_EFFECT"
+  | "ROOM_STATUS"
+  | "DEVICE_STATUS"
+  | "SCENE"
+  | "CANCEL_EFFECT"
+  | "HELP"
   | "CREATE_AUTOMATION"
   | "QUERY_SENSOR"
   | "QUERY_HISTORY"
   | "EXPLAIN_ACTION"
-  | "TIMED_EFFECT"
   | "UNKNOWN";
 
 export interface AssistantIntentDto {
@@ -231,8 +239,10 @@ export interface AssistantIntentDto {
   /** For intent execution results */
   action?: ActionDto | null;
   rule?: AutomationRuleDto | null;
-  /** Started timed effect (blink/flash), when intent === TIMED_EFFECT */
+  /** Started timed effect (blink) or timed action (on-then-off), when applicable. */
   effect?: EffectStateDto | null;
+  /** Devices involved in multi-target commands. */
+  devices?: DeviceName[];
   data?: unknown;
   /** End-to-end time the backend spent handling the utterance. */
   latency_ms?: number;
@@ -258,6 +268,7 @@ export interface ExplainResultDto {
 
 // ------------------------------------------------------------- timed effects
 export type EffectStatus = "running" | "completed" | "failed" | "cancelled";
+export type EffectMode = "blink" | "auto_off" | "delayed";
 
 export interface EffectActionDto {
   device: string;
@@ -268,13 +279,18 @@ export interface EffectActionDto {
 
 export interface EffectStateDto {
   effect_id: number;
-  mode: "blink";
+  mode: EffectMode;
   target: string;
-  cycles: number;
-  on_ms: number;
-  off_ms: number;
-  /** Restore the pre-effect device states when finished. */
-  restore: boolean;
+  /** Blink only. */
+  cycles?: number;
+  on_ms?: number;
+  off_ms?: number;
+  /** Timed action only: wait before applying final_state. */
+  delay_ms?: number;
+  initial_state?: DeviceState | null;
+  final_state?: DeviceState | null;
+  /** Blink only: restore the pre-effect device states when finished. */
+  restore?: boolean;
   status: EffectStatus;
   started_at: string;
   finished_at: string | null;

@@ -12,14 +12,19 @@ export interface ParsedIntent {
   intent: IntentKind;
   confidence: number;
   device?: DeviceName | "all_lights";
+  devices?: Array<DeviceName | "all_lights">;
   state?: DeviceState;
   sensor?: SensorType;
   period?: string;
-  effect_mode?: "blink";
+  effect_mode?: "blink" | "auto_off" | "delayed";
   cycles?: number;
   on_ms?: number;
   off_ms?: number;
+  delay_ms?: number;
+  initial_state?: DeviceState;
+  final_state?: DeviceState;
   restore?: boolean;
+  scene?: "all_off" | "all_on";
   reply?: string;
 }
 
@@ -148,6 +153,35 @@ function parseBlinkRequest(text: string): BlinkRequest | null {
   };
 }
 
+/** All device mentions in a sentence (specific devices and the lights group). */
+function collectDevices(text: string): Array<DeviceName | "all_lights"> {
+  const found: Array<DeviceName | "all_lights"> = [];
+  for (const [pattern, device] of DEVICE_WORDS) {
+    if (pattern.test(text) && !found.includes(device)) found.push(device);
+  }
+  if (ALL_LIGHTS.test(text) && !found.includes("all_lights")) found.push("all_lights");
+  return found;
+}
+
+/** "after 10 seconds", "in 2 minutes", "for 30 s" -> milliseconds (1000..300000). */
+function parseDelayMs(text: string): number | undefined {
+  const match = /(?:after|in|for)\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m)\b/.exec(text);
+  if (!match) return undefined;
+  const amount = Number.parseInt(match[1] ?? "", 10);
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  const unit = match[2] ?? "s";
+  const ms = unit.startsWith("m") ? amount * 60_000 : amount * 1_000;
+  return Math.min(300_000, Math.max(1_000, ms));
+}
+
+function timedActionReply(delayMs: number, initial: DeviceState | null, final: DeviceState, device: string): string {
+  const seconds = Math.round(delayMs / 1000);
+  const label = device === "all_lights" ? "all the lights" : device;
+  if (initial === "ON") return `Turning on ${label} now and off in ${seconds} seconds.`;
+  if (initial === "OFF") return `Turning off ${label} now and on in ${seconds} seconds.`;
+  return `Turning ${final === "ON" ? "on" : "off"} ${label} in ${seconds} seconds.`;
+}
+
 /** Deterministic intent parser. */
 export function parseIntentFallback(rawText: string): ParsedIntent {
   const text = rawText.toLowerCase().trim();
@@ -172,6 +206,114 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
       period: detectPeriod(text),
       reply: "Checking the room activity.",
     };
+  }
+
+  // ---------------------------------------------------------- interactive extras
+  if (/\b(?:what can you do|what do you do|capabilities|how can i use you|^help\b|^commands\b)/.test(text)) {
+    return { intent: "HELP", confidence: 0.98, reply: "I can help you control the room." };
+  }
+
+  if (/^(?:please\s+)?(?:cancel|stop|abort|kill)\b.*\b(?:timer|effect|blink|countdown|reminder)\b/.test(text) ||
+      /^(?:stop|cancel)(?: that| it)?[.!?]*$/.test(text)) {
+    return { intent: "CANCEL_EFFECT", confidence: 0.95, reply: "Cancelling the timer." };
+  }
+
+  if (/\b(?:good\s*night|night\s*night|sleep\s*time|going to bed|leaving home|i'?m leaving|away mode)\b/.test(text)) {
+    return { intent: "SCENE", confidence: 0.95, scene: "all_off", reply: "Good night — turning everything off." };
+  }
+  if (/\b(?:i'?m home|i'?m back|i am home|welcome home|arrived home)\b/.test(text)) {
+    return { intent: "SCENE", confidence: 0.9, scene: "all_on", reply: "Welcome home — turning the lights on." };
+  }
+  if (/\b(?:turn|switch|put)\s+(?:everything|all devices|the whole room)\s+(on|off)\b/.test(text) ||
+      /\b(?:everything|all devices)\s+(?:on|off)\b/.test(text)) {
+    const scene = /\boff\b/.test(text) ? "all_off" : "all_on";
+    return { intent: "SCENE", confidence: 0.95, scene, reply: scene === "all_off" ? "Turning everything off." : "Turning everything on." };
+  }
+
+  if (/\b(?:status|summary|overview)\b/.test(text) ||
+      /\bwhich\s+(?:lights?|devices?)\s+(?:are|is)\b/.test(text) ||
+      /\bwhat(?:'s| is)\s+(?:on|running|happening)(?: right now)?\b/.test(text) ||
+      /\bhow(?:'s| is)\s+(?:the\s+)?room\b/.test(text) ||
+      /\bgive me (?:a )?(?:status|summary|report)\b/.test(text)) {
+    return { intent: "ROOM_STATUS", confidence: 0.92, reply: "Checking the room." };
+  }
+
+  if (/^\s*(?:is|are)\s+(?:the\s+)?\w[\w\s]*?\s+(?:on|off|running|lit|closed|open)\b/.test(text)) {
+    const target = collectDevices(text)[0];
+    if (target) return { intent: "DEVICE_STATUS", confidence: 0.9, device: target, reply: "Checking the device." };
+  }
+
+  // toggle (only the explicit word - "switch on" is still a control command)
+  if (/\btoggle\b/.test(text)) {
+    const targets = collectDevices(text);
+    const target = targets[0] ?? device;
+    if (target) {
+      return {
+        intent: "TOGGLE",
+        confidence: 0.95,
+        device: target,
+        reply: `Toggling ${target === "all_lights" ? "all the lights" : target}.`,
+      };
+    }
+  }
+
+  // ---------------------------------------------------- delayed on/off (timed action)
+  const delayMs = parseDelayMs(text);
+  if (delayMs !== undefined) {
+    const mentionsTurnOn = /\b(?:turn|switch|put)\b[^.]*?\bon\b/.test(text) || /\bturn\s+on\b/.test(text);
+    const mentionsTurnOff = /\b(?:turn|switch|put)\b[^.]*?\boff\b/.test(text) || /\bturn\s+off\b/.test(text) || /\bit\s+off\b/.test(text);
+    const target = collectDevices(text)[0] ?? device;
+    const label = target ?? "all_lights";
+    if (mentionsTurnOn && mentionsTurnOff) {
+      return {
+        intent: "TIMED_ACTION",
+        confidence: 0.95,
+        device: target,
+        delay_ms: delayMs,
+        initial_state: "ON",
+        final_state: "OFF",
+        reply: timedActionReply(delayMs, "ON", "OFF", label),
+      };
+    }
+    if (mentionsTurnOff) {
+      return {
+        intent: "TIMED_ACTION",
+        confidence: 0.92,
+        device: target,
+        delay_ms: delayMs,
+        final_state: "OFF",
+        reply: timedActionReply(delayMs, null, "OFF", label),
+      };
+    }
+    if (mentionsTurnOn) {
+      const autoOff = /\bfor\s+\d+/.test(text) || /\boff\b/.test(text);
+      return {
+        intent: "TIMED_ACTION",
+        confidence: 0.9,
+        device: target,
+        delay_ms: delayMs,
+        ...(autoOff ? { initial_state: "ON", final_state: "OFF" } : { final_state: "ON" }),
+        reply: autoOff
+          ? timedActionReply(delayMs, "ON", "OFF", label)
+          : timedActionReply(delayMs, null, "ON", label),
+      };
+    }
+  }
+
+  // -------------------------------------------------------------- multi-target control
+  if (state) {
+    const targets = collectDevices(text);
+    if (targets.length >= 2) {
+      return {
+        intent: "MULTI_CONTROL",
+        confidence: 0.93,
+        devices: targets,
+        state,
+        reply: `${state === "ON" ? "Turning on" : "Turning off"} ${targets
+          .map((entry) => (entry === "all_lights" ? "all the lights" : entry))
+          .join(" and ")}.`,
+      };
+    }
   }
 
   const blink = parseBlinkRequest(text);
