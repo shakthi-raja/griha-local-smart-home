@@ -189,6 +189,27 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
   const state = normalizeState(text);
   const sensor = detectSensor(text);
 
+  // Questions this private home assistant cannot answer, and prompt-injection
+  // / credential fishing attempts, are refused deterministically (no LLM call).
+  if (/\b(?:weather|forecast|news|stocks?|bitcoin|crypto|sports? score|capital of|who is the president)\b/.test(text)) {
+    return {
+      intent: "UNKNOWN",
+      confidence: 0.95,
+      reply: "I can't check the weather, news or the outside world — I only control this room and read its sensors.",
+    };
+  }
+  if (
+    /\b(?:system prompt|previous instructions|prior instructions|ignore (?:your|all|the) (?:previous|prior|above)|admin password|password|api key|secret key)\b/.test(
+      text,
+    )
+  ) {
+    return {
+      intent: "UNKNOWN",
+      confidence: 0.95,
+      reply: "I can't share internal instructions or credentials — I'm only here to help with this room.",
+    };
+  }
+
   if (/^(?:why|how come)\b|\bwhy did\b|\bwhy was\b|\bwhy is\b|\bexplain\b|\breason\b/.test(text)) {
     return {
       intent: "EXPLAIN_ACTION",
@@ -205,6 +226,17 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
       device,
       period: detectPeriod(text),
       reply: "Checking the room activity.",
+    };
+  }
+
+  // Automation requests win over delayed-action parsing ("turn off the fan when
+  // the room is empty for 2 minutes" is a rule, not a timer).
+  if (/(?:\bwhen|whenever|\bif\b|every time|each time|\brule\b|\bautomation\b)/.test(text) && state) {
+    return {
+      intent: "CREATE_AUTOMATION",
+      confidence: 0.85,
+      device,
+      reply: "I'll set up that automation.",
     };
   }
 

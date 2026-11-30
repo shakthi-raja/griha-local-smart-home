@@ -38,6 +38,8 @@ export interface ChatOptions {
   system: string;
   user: string;
   json?: boolean;
+  /** JSON Schema for Ollama structured outputs (grammar-constrained decoding). */
+  formatSchema?: unknown;
   temperature?: number;
   numPredict?: number;
   timeoutMs?: number;
@@ -51,7 +53,7 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
       { role: "user", content: options.user },
     ],
     stream: false,
-    format: options.json === false ? undefined : "json",
+    format: options.formatSchema ?? (options.json === false ? undefined : "json"),
     keep_alive: "30m",
     options: {
       temperature: options.temperature ?? 0,
@@ -137,6 +139,14 @@ export async function ollamaJson<T>(options: {
 }): Promise<{ data: T; latencyMs: number; raw: string }> {
   const retries = options.retries ?? 1;
   let lastProblem = "";
+  // Use Ollama structured outputs (JSON-schema grammar) when possible: the
+  // decoder can only emit a valid shape, which cuts retries and malformed output.
+  let formatSchema: unknown;
+  try {
+    formatSchema = z.toJSONSchema(options.schema, { io: "output" });
+  } catch (err) {
+    logger.debug({ err }, "Could not derive a JSON schema - falling back to plain JSON mode");
+  }
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const user =
@@ -147,6 +157,7 @@ export async function ollamaJson<T>(options: {
       system: options.system,
       user,
       json: true,
+      formatSchema,
       numPredict: options.numPredict,
       timeoutMs: options.timeoutMs,
     });

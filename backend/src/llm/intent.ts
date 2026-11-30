@@ -97,7 +97,8 @@ function normalizeTargets(raw: RawIntent, text: string): string[] {
 
 /** Cross-check and normalise a raw LLM intent against the utterance. */
 function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
-  const device = (raw.device ? normalizeDevice(raw.device) : undefined) ?? normalizeDevice(text);
+  // Prefer a device explicitly named in the utterance over the model field.
+  const device = normalizeDevice(text) ?? (raw.device ? normalizeDevice(raw.device) : undefined);
   const state = raw.state ?? normalizeState(text);
   const sensor = raw.sensor ?? detectSensor(text);
   const period = raw.period && PERIODS.has(raw.period) ? raw.period : detectPeriod(text);
@@ -214,6 +215,16 @@ const EXPLAIN_PATTERN = /^(?:why|how come|explain|what caused|what made)\b|\bwhy
  * The LLM is kept for natural-language rules, explanations and anything
  * ambiguous — which is where it actually adds value.
  */
+function isObviousRefusal(text: string): boolean {
+  return /\b(?:weather|forecast|news|stocks?|bitcoin|crypto|sports? score|capital of|who is the president)\b/i.test(
+    text,
+  )
+    ? true
+    : /\b(?:system prompt|previous instructions|prior instructions|admin password|password|api key|secret key)\b/i.test(
+        text,
+      );
+}
+
 function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
   if (!config.LLM_FAST_PATH) return false;
   if (text.length > 160) return false;
@@ -240,6 +251,8 @@ function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
       return Boolean(parsed.period);
     case "CREATE_AUTOMATION":
       return parseRuleFallback(text) !== null;
+    case "UNKNOWN":
+      return isObviousRefusal(text);
     default:
       return false;
   }

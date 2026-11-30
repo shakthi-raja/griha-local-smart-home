@@ -13,7 +13,8 @@
     "ai:smoke": "tsx src/tools/ai-smoke.ts",
     "resilience:smoke": "tsx src/tools/resilience-smoke.ts",
     "touch:smoke": "tsx src/tools/touch-smoke.ts",
-    "assistant:scan": "tsx src/tools/assistant-scan.ts"
+    "assistant:scan": "tsx src/tools/assistant-scan.ts",
+    "assistant:eval": "tsx src/tools/assistant-eval.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",

@@ -33,4 +33,8 @@ export class AppError extends Error {
   static serviceUnavailable(message: string, code = "SERVICE_UNAVAILABLE"): AppError {
     return new AppError(503, code, message);
   }
+
+  static tooManyRequests(message: string, code = "RATE_LIMITED"): AppError {
+    return new AppError(429, code, message);
+  }
 }

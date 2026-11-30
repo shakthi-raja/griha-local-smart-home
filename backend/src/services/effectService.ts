@@ -12,6 +12,7 @@ import { resolveTargets, sendCommand } from "./actionService";
 import { deviceStore } from "./deviceStore";
 import { logEvent } from "./eventService";
 import { clearOverridesFor } from "./overrideService";
+import { recordTimerEvent } from "./metricsService";
 
 /**
  * Bounded timed actions and effects.
@@ -199,6 +200,7 @@ export async function startBlinkEffect(input: BlinkEffectBody): Promise<EffectSt
     restoreStates,
   );
 
+  recordTimerEvent("started");
   await logEvent({
     type: "system",
     description: `Timed effect #${runtime.state.effect_id} started: blink ${target} ×${cycles} (${onMs} ms on / ${offMs} ms off)`,
@@ -242,6 +244,7 @@ export async function startTimedAction(input: TimedActionInput): Promise<EffectS
       : `Timed action #${runtime.state.effect_id} started: ${target} ${input.final_state} in ${Math.round(
           delayMs / 1000,
         )} s`;
+  recordTimerEvent("started");
   await logEvent({
     type: "system",
     description,
@@ -394,6 +397,7 @@ export function getActiveEffect(): EffectStateDto | null {
 export function cancelEffect(effectId: number): boolean {
   if (!activeRuntime || activeRuntime.state.effect_id !== effectId) return false;
   activeRuntime.cancelled = true;
+  recordTimerEvent("cancelled");
   for (const waiter of activeRuntime.waiters) waiter();
   activeRuntime.waiters.clear();
   return true;

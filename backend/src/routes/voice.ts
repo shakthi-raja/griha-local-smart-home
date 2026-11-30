@@ -3,6 +3,7 @@ import { z } from "zod";
 import { AppError } from "../errors";
 import { logger } from "../logger";
 import { synthesizeSpeech, transcribeAudio, voiceHealth } from "../voice/voiceService";
+import { recordVoice } from "../services/metricsService";
 import { parseWith } from "./util";
 
 const speakBodySchema = z.object({
@@ -29,8 +30,10 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
     const mimeType = String(request.headers["content-type"] ?? "application/octet-stream");
     try {
       const result = await transcribeAudio(body, mimeType);
+      recordVoice("stt", result.latencyMs, true);
       return { text: result.text, latency_ms: result.latencyMs };
     } catch (err) {
+      recordVoice("stt", 0, false);
       logger.warn(
         {
           err,
@@ -50,8 +53,10 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
   /** Offline TTS: returns a 22.05 kHz mono WAV the browser can play directly. */
   app.post("/voice/speak", async (request, reply) => {
     const { text } = parseWith(speakBodySchema, request.body);
+    const started = Date.now();
     try {
       const result = await synthesizeSpeech(text);
+      recordVoice("tts", result.latencyMs, true);
       reply
         .header("content-type", "audio/wav")
         .header("content-length", String(result.audio.length))
@@ -59,6 +64,7 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
         .header("x-tts-latency-ms", String(result.latencyMs));
       return reply.send(result.audio);
     } catch (err) {
+      recordVoice("tts", Date.now() - started, false);
       logger.warn({ err, textLength: text.length }, "Speech synthesis failed");
       throw AppError.serviceUnavailable(
         `Speech synthesis failed: ${err instanceof Error ? err.message : String(err)}`,

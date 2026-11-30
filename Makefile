@@ -10,8 +10,8 @@ COMPOSE := docker compose
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
         db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
-        assistant-scan sim sim-idle sim-control sim-sensor seed web web-prod stt tts \
-        voice-test offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave
+        assistant-scan assistant-eval sim sim-idle sim-control sim-sensor seed web web-prod \
+        stt tts voice-test offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -127,6 +127,9 @@ voice-test:
 
 assistant-scan: ## Natural-language assistant regression scan (timers, status, scenes, follow-ups)
 	cd backend && pnpm exec tsx src/tools/assistant-scan.ts
+
+assistant-eval: ## Golden-set intent evaluation (accuracy, fast-path ratio, latency)
+	cd backend && pnpm exec tsx src/tools/assistant-eval.ts
 
 stt: ## Transcribe an audio file: make stt FILE=recording.wav
 	./scripts/stt.sh "$(FILE)"

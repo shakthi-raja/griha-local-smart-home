@@ -350,13 +350,15 @@ async function main(): Promise<void> {
       { method: "POST", body: JSON.stringify({ text: "turn on the fan" }) },
       30_000,
     );
+    // Simple commands are answered by the deterministic fast path (or the
+    // fallback parser) even when the LLM is down - both are valid here.
     if (
       fallbackIntent.status === 200 &&
       fallbackIntent.body.intent === "DEVICE_CONTROL" &&
-      fallbackIntent.body.source === "fallback" &&
+      (fallbackIntent.body.source === "fallback" || fallbackIntent.body.source === "fast") &&
       fallbackIntent.body.reply.length > 0
     ) {
-      ok(`fallback intent worked without the LLM ("${fallbackIntent.body.reply}")`);
+      ok(`fallback intent worked without the LLM (${fallbackIntent.body.source}) ("${fallbackIntent.body.reply}")`);
     } else {
       bad(`fallback intent failed: ${JSON.stringify(fallbackIntent.body)}`);
     }

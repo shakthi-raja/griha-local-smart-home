@@ -22,6 +22,7 @@ import { fetchActionDetail } from "../services/historyService";
 import { createRule } from "../services/ruleService";
 import { sensorStore } from "../services/sensorStore";
 import { getConversation, rememberConversation } from "../services/conversationService";
+import { recordAssistant, recordAssistantError, recordClarification } from "../services/metricsService";
 import { explainQuestion } from "./explainService";
 import { parseUserIntent, type ParsedIntent } from "./intent";
 import { describeRule, parseRuleText } from "./ruleParser";
@@ -392,6 +393,22 @@ export async function handleAssistantUtterance(
     source,
   };
 
+  const COMMAND_INTENTS = new Set<IntentKind>([
+    "DEVICE_CONTROL",
+    "MULTI_CONTROL",
+    "TOGGLE",
+    "TIMED_ACTION",
+    "TIMED_EFFECT",
+    "SCENE",
+  ]);
+  if (source === "llm" && parsed.confidence < 0.55 && COMMAND_INTENTS.has(parsed.intent)) {
+    recordClarification();
+    intent.reply =
+      "I'm not completely sure I understood that. Could you say it again with the device and the action you want?";
+    intent.latency_ms = Date.now() - started;
+    return intent;
+  }
+
   const conversation = getConversation(sessionId);
   const rememberedTargets = (): DeviceName[] => {
     if (parsed.intent === "DEVICE_CONTROL" || parsed.intent === "TOGGLE" || parsed.intent === "TIMED_ACTION") {
@@ -410,8 +427,15 @@ export async function handleAssistantUtterance(
   try {
     switch (parsed.intent) {
       case "DEVICE_CONTROL": {
-        if (!parsed.device || !parsed.state) {
-          throw AppError.unprocessable("I couldn't work out which device or state you meant.");
+        if (!parsed.device) {
+          recordClarification();
+          intent.reply = "Which device should I switch? For example: turn on the desk lamp.";
+          break;
+        }
+        if (!parsed.state) {
+          recordClarification();
+          intent.reply = `Should I turn ${targetLabel(parsed.device)} on or off?`;
+          break;
         }
         const state = parsed.state as DeviceState;
         const execution = await executeCommands([parsed.device], state, { intent: "DEVICE_CONTROL" });
@@ -426,8 +450,15 @@ export async function handleAssistantUtterance(
       }
 
       case "MULTI_CONTROL": {
-        if (!parsed.devices || parsed.devices.length === 0 || !parsed.state) {
-          throw AppError.unprocessable("I couldn't work out which devices or state you meant.");
+        if (!parsed.devices || parsed.devices.length === 0) {
+          recordClarification();
+          intent.reply = "Which devices should I switch?";
+          break;
+        }
+        if (!parsed.state) {
+          recordClarification();
+          intent.reply = "Should I turn those devices on or off?";
+          break;
         }
         const state = parsed.state as DeviceState;
         // all_lights already covers the individual lights; drop duplicates.
@@ -445,7 +476,11 @@ export async function handleAssistantUtterance(
 
       case "TOGGLE": {
         const target = parsed.device ?? conversation?.lastDevices[0];
-        if (!target) throw AppError.unprocessable("Tell me which device to toggle.");
+        if (!target) {
+          recordClarification();
+          intent.reply = "Which device should I toggle?";
+          break;
+        }
         const current = deviceStore.get(target)?.state ?? "OFF";
         const state: DeviceState = current === "ON" ? "OFF" : "ON";
         const execution = await executeCommands([target], state, { intent: "TOGGLE" });
@@ -460,7 +495,11 @@ export async function handleAssistantUtterance(
       case "TIMED_ACTION": {
         const target = parsed.device ?? conversation?.lastDevices[0] ?? "all_lights";
         const delayMs = parsed.delay_ms;
-        if (!delayMs) throw AppError.unprocessable("How long should the delay be?");
+        if (!delayMs) {
+          recordClarification();
+          intent.reply = "How long should the delay be? For example: turn it off after 10 seconds.";
+          break;
+        }
         const finalState = parsed.final_state ?? "OFF";
         const effect = await startTimedAction({
           target,
@@ -604,6 +643,7 @@ export async function handleAssistantUtterance(
         break;
     }
   } catch (err) {
+    recordAssistantError(parsed.intent);
     if (err instanceof AppError) throw err;
     logger.error({ err, intent: parsed.intent }, "Assistant intent execution failed");
     throw AppError.serviceUnavailable(
@@ -618,6 +658,7 @@ export async function handleAssistantUtterance(
   }
 
   intent.latency_ms = Date.now() - started;
+  recordAssistant({ intent: intent.intent, source: source as "llm" | "fallback" | "fast", latencyMs: intent.latency_ms });
   logger.info(
     {
       intent: intent.intent,
