@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { AppError } from "../errors";
+import { logger } from "../logger";
 import { synthesizeSpeech, transcribeAudio, voiceHealth } from "../voice/voiceService";
 import { parseWith } from "./util";
 
@@ -30,6 +31,15 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
       const result = await transcribeAudio(body, mimeType);
       return { text: result.text, latency_ms: result.latencyMs };
     } catch (err) {
+      logger.warn(
+        {
+          err,
+          bytes: body.length,
+          mimeType,
+          message: err instanceof Error ? err.message : String(err),
+        },
+        "Speech recognition failed",
+      );
       throw AppError.serviceUnavailable(
         `Speech recognition failed: ${err instanceof Error ? err.message : String(err)}`,
         "STT_FAILED",
@@ -49,6 +59,7 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
         .header("x-tts-latency-ms", String(result.latencyMs));
       return reply.send(result.audio);
     } catch (err) {
+      logger.warn({ err, textLength: text.length }, "Speech synthesis failed");
       throw AppError.serviceUnavailable(
         `Speech synthesis failed: ${err instanceof Error ? err.message : String(err)}`,
         "TTS_FAILED",

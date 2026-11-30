@@ -141,7 +141,7 @@ async function summarizeActivity(text: string, period?: string): Promise<Activit
 export interface AutomationFromTextResult {
   rule: Awaited<ReturnType<typeof createRule>>;
   reply: string;
-  parser: "llm" | "fallback";
+  parser: "llm" | "fallback" | "fast";
   latencyMs: number;
 }
 
@@ -157,7 +157,10 @@ export async function createAutomationFromText(text: string): Promise<Automation
       "RULE_PARSE_FAILED",
     );
   }
-  const rule = await createRule(parsed.rule, { source: "llm", createdBy: 1 });
+  const rule = await createRule(parsed.rule, {
+    source: parsed.source === "llm" ? "llm" : "user",
+    createdBy: 1,
+  });
   await automationEngine.reload();
   return {
     rule,

@@ -261,7 +261,7 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
   }
   if (events.length > 0) {
     const eventText = events
-      .slice(0, 8)
+      .slice(0, 4)
       .map((event) => `${localTimeSeconds(new Date(event.occurred_at))} ${event.description}`)
       .join("; ");
     facts.push(`Event log around the action: ${eventText}.`);
@@ -289,8 +289,8 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
         system: EXPLAIN_SYSTEM_PROMPT,
         user: `QUESTION: ${question}\n\nFACTS:\n${facts.map((fact) => `- ${fact}`).join("\n")}`,
         schema: explanationSchema,
-        numPredict: 100,
-        timeoutMs: 30_000,
+        numPredict: 80,
+        timeoutMs: 25_000,
       });
       answer = result.data.answer.trim();
       source = "llm";

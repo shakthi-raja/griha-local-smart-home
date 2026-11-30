@@ -27,7 +27,7 @@ type RawRule = z.infer<typeof ruleSchema>;
 
 export interface RuleParseResult {
   rule: CreateRuleBody;
-  source: "llm" | "fallback";
+  source: "llm" | "fallback" | "fast";
   latencyMs: number;
 }
 
@@ -79,6 +79,12 @@ export async function parseRuleText(text: string): Promise<RuleParseResult> {
   const fallback: RuleParseResult | null = fallbackRule
     ? { rule: fallbackRule as unknown as CreateRuleBody, source: "fallback", latencyMs: 0 }
     : null;
+
+  // The deterministic parser understands the common rule phrasings instantly.
+  // Only send the request to the LLM when it does not (complex/ambiguous rules).
+  if (config.LLM_FAST_PATH && fallback && text.length <= 220) {
+    return { ...fallback, source: "fast" };
+  }
 
   if (!shouldUseLlm()) {
     if (!fallback) throw new Error("Could not understand the automation request");

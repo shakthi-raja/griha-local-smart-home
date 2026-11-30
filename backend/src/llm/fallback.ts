@@ -340,10 +340,39 @@ export function parseRuleFallback(rawText: string): ParsedRule | null {
       if (sensor === "occupancy") {
         return condition.value === "true" ? "motion is detected" : "the room is empty";
       }
+      if (sensor === "brightness") {
+        return condition.operator === "<"
+          ? `it is dark (brightness below ${condition.value} ADC)`
+          : `it is bright (brightness above ${condition.value} ADC)`;
+      }
+      if (sensor === "temperature") {
+        return `temperature is ${condition.operator === "<" ? "below" : "above"} ${condition.value} °C`;
+      }
+      if (sensor === "humidity") {
+        return `humidity is ${condition.operator === "<" ? "below" : "above"} ${condition.value} %`;
+      }
       return `${sensor} is ${condition.operator === "<" ? "below" : "above"} ${condition.value}`;
     })
     .join(" and ");
-  const ruleName = `${state === "ON" ? "Turn on" : "Turn off"} ${targetLabel} when ${conditionLabel}`.slice(0, 60);
+  // Short, readable name; the full conditions are in the description.
+  const shortLabel = conditions
+    .map((condition) => {
+      if (condition.sensor_type === "occupancy") {
+        return condition.value === "true" ? "motion" : "empty room";
+      }
+      if (condition.sensor_type === "brightness") {
+        return condition.operator === "<" ? "dark" : "bright";
+      }
+      if (condition.sensor_type === "temperature") {
+        return condition.operator === "<" ? "cold" : "hot";
+      }
+      if (condition.sensor_type === "humidity") {
+        return condition.operator === "<" ? "dry" : "humid";
+      }
+      return condition.sensor_type;
+    })
+    .join(" and ");
+  const ruleName = `${state === "ON" ? "Turn on" : "Turn off"} ${targetLabel} when ${shortLabel}`.slice(0, 90);
 
   return {
     rule_name: ruleName,

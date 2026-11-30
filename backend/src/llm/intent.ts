@@ -2,7 +2,14 @@ import { z } from "zod";
 import { config } from "../config";
 import { logger } from "../logger";
 import type { IntentKind, SensorType } from "@smarthome/shared";
-import { detectPeriod, detectSensor, normalizeDevice, normalizeState, parseIntentFallback } from "./fallback";
+import {
+  detectPeriod,
+  detectSensor,
+  normalizeDevice,
+  normalizeState,
+  parseIntentFallback,
+  parseRuleFallback,
+} from "./fallback";
 import { ollamaJson, shouldUseLlm } from "./ollama";
 import { INTENT_SYSTEM_PROMPT } from "./prompts";
 
@@ -127,6 +134,10 @@ function isFastPathCandidate(parsed: IntentParseResult["parsed"], text: string):
       return Boolean(parsed.period);
     case "TIMED_EFFECT":
       return Boolean(parsed.effect_mode);
+    case "CREATE_AUTOMATION":
+      // Only skip the LLM when the deterministic rule parser fully understands
+      // the sentence (common phrasings: motion + dark, temperature, humidity...).
+      return parseRuleFallback(text) !== null;
     default:
       return false;
   }

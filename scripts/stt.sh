@@ -10,7 +10,7 @@
 #
 # Env overrides:
 #   WHISPER_MODEL    absolute path to a ggml model   (default llm/models/ggml-base.en.bin)
-#   WHISPER_THREADS  cpu threads for inference       (default: nproc)
+#   WHISPER_THREADS  cpu threads for inference       (default: 3, or nproc if smaller)
 #   WHISPER_PROMPT   initial prompt / vocabulary bias (default: smart-home terms)
 # ---------------------------------------------------------------------------
 set -euo pipefail
@@ -54,7 +54,14 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   exit 1
 fi
 
-threads="${WHISPER_THREADS:-$(nproc 2>/dev/null || echo 4)}"
+_nproc="$(nproc 2>/dev/null || echo 4)"
+# 3 threads by default: the CPU is shared with the local LLM/dashboard, and
+# benchmarked faster than 4 threads when the machine is not idle.
+if [[ -z "${WHISPER_THREADS:-}" ]]; then
+  if (( _nproc > 3 )); then threads=3; else threads=$_nproc; fi
+else
+  threads="$WHISPER_THREADS"
+fi
 
 # Bias the decoder towards this project's vocabulary: without it the base model
 # hears "fan one" as "FAM 1"; with it it prints "fan1", which matches the

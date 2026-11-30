@@ -10,8 +10,8 @@ COMPOSE := docker compose
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
         db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
-        sim sim-idle sim-control sim-sensor seed web stt tts offline-check \
-        llm-speed llm-warm llm-reset cpu-performance cpu-powersave
+        sim sim-idle sim-control sim-sensor seed web web-prod stt tts voice-test \
+        offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -110,11 +110,20 @@ sim-sensor: ## Simulate ONLY the sensor board (use with the real control board)
 seed: ## Fill InfluxDB with 48h of realistic sensor history
 	cd backend && pnpm exec tsx src/tools/seed-influx.ts
 
-web: ## Run the Next.js dashboard (port 3000)
+web: ## Run the Next.js dashboard in dev mode (port 3000)
 	cd frontend && pnpm dev
+
+web-prod: ## Build + run the dashboard in production mode (faster, no HMR; stop 'make web' first)
+	pnpm --filter @smarthome/web build
+	pnpm --filter @smarthome/web start
+
+voice-test: ## Test the offline voice pipeline (TTS -> STT, direct + via the dashboard)
 
 offline-check: ## Audit offline readiness (add WITH_TESTS=1 for smoke suites)
 	./scripts/offline-check.sh $(if $(WITH_TESTS),--with-tests,)
+
+voice-test:
+	./scripts/voice-test.sh
 
 stt: ## Transcribe an audio file: make stt FILE=recording.wav
 	./scripts/stt.sh "$(FILE)"

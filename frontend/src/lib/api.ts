@@ -433,13 +433,25 @@ export const api = {
     const mimeType = baseType?.trim().toLowerCase() || "audio/webm";
     const scope = abortScope(options.signal, STT_TIMEOUT_MS);
     try {
-      const response = await fetch(`${API_BASE}/api/voice/transcribe`, {
+      // One quick retry for 5xx: the backend may have been restarting or the
+      // dev proxy briefly lost the connection.
+      let response = await fetch(`${API_BASE}/api/voice/transcribe`, {
         method: "POST",
         headers: { "content-type": mimeType },
         body: audio,
         signal: scope.signal,
         cache: "no-store",
       });
+      if (response.status >= 500) {
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+        response = await fetch(`${API_BASE}/api/voice/transcribe`, {
+          method: "POST",
+          headers: { "content-type": mimeType },
+          body: audio,
+          signal: scope.signal,
+          cache: "no-store",
+        });
+      }
       if (!response.ok) {
         const body = await readErrorBody(response);
         if (body.error === "STT_FAILED") {
@@ -461,6 +473,14 @@ export const api = {
         }
         if (response.status === 413) {
           return { ok: false, code: "failed", message: "That recording was too large. Try a shorter clip." };
+        }
+        if (response.status >= 500) {
+          return {
+            ok: false,
+            code: "failed",
+            message:
+              "The local server was busy or restarting — the mic clip could not be processed. Try again in a moment.",
+          };
         }
         if (response.status === 404) {
           return {
@@ -521,6 +541,14 @@ export const api = {
         const body = await readErrorBody(response);
         if (body.error === "TTS_FAILED") {
           return { ok: false, code: "failed", message: "The local speech synthesiser failed. Replies stay on screen." };
+        }
+        if (response.status >= 500) {
+          return {
+            ok: false,
+            code: "failed",
+            message:
+              "The local server was busy or restarting — the mic clip could not be processed. Try again in a moment.",
+          };
         }
         if (response.status === 404) {
           return { ok: false, code: "unsupported", message: "This backend does not expose speech synthesis yet." };
