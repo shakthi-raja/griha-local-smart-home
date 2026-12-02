@@ -5,6 +5,7 @@ import type { DeviceName, DeviceState, IntentKind, SensorType } from "@smarthome
 import {
   detectPeriod,
   detectSensor,
+  isObviousRefusal,
   normalizeDevice,
   normalizeState,
   parseIntentFallback,
@@ -215,16 +216,6 @@ const EXPLAIN_PATTERN = /^(?:why|how come|explain|what caused|what made)\b|\bwhy
  * The LLM is kept for natural-language rules, explanations and anything
  * ambiguous — which is where it actually adds value.
  */
-function isObviousRefusal(text: string): boolean {
-  return /\b(?:weather|forecast|news|stocks?|bitcoin|crypto|sports? score|capital of|who is the president)\b/i.test(
-    text,
-  )
-    ? true
-    : /\b(?:system prompt|previous instructions|prior instructions|admin password|password|api key|secret key)\b/i.test(
-        text,
-      );
-}
-
 function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
   if (!config.LLM_FAST_PATH) return false;
   if (text.length > 160) return false;

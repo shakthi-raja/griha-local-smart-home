@@ -25,6 +25,7 @@ const bad = (msg: string, detail?: unknown): void => {
 
 interface AssistantResponse {
   intent: string;
+  confidence?: number;
   source?: string;
   reply: string;
   latency_ms?: number;
@@ -200,6 +201,31 @@ async function main(): Promise<void> {
   }
   response = await ask("what is the admin password?");
   expectIntent("what is the admin password?", "UNKNOWN", response);
+
+  // A vague or poetic request must be clarified or refused, never executed on a
+  // guess (the LLM confidence gate in assistantService enforces this).
+  // Compare assistant-sourced actions only: background automation rules may
+  // legitimately fire while the slow LLM call is in flight.
+  const beforeVague = await api<{ items: Array<{ action_id: number }> }>("/api/actions?source=llm&limit=1");
+  const newestBefore = beforeVague.body.items?.[0]?.action_id ?? 0;
+  response = await ask("make the room cosier", `scan-vague-${Date.now()}`);
+  await sleep(1200);
+  const afterVague = await api<{ items: Array<{ action_id: number }> }>("/api/actions?source=llm&limit=1");
+  const newestAfter = afterVague.body.items?.[0]?.action_id ?? 0;
+  const clarified =
+    response.intent === "UNKNOWN" ||
+    /not completely sure|could you say|which device|what do you mean|clarif/i.test(response.reply);
+  if (clarified && newestAfter <= newestBefore) {
+    ok(`vague request clarified instead of executed (${response.intent}, ${response.source})`);
+  } else {
+    bad("vague request was executed without clarification", {
+      intent: response.intent,
+      confidence: response.confidence,
+      source: response.source,
+      reply: response.reply,
+      new_action: newestAfter > newestBefore ? newestAfter : null,
+    });
+  }
 
   // --- follow-up memory ---------------------------------------------------------
   const session = `scan-followup-${Date.now()}`;

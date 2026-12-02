@@ -44,9 +44,10 @@ export interface ParsedRule {
 }
 
 const DEVICE_WORDS: Array<[RegExp, DeviceName]> = [
-  [/\blight\s*(?:1|one)\b/, "light1"],
-  [/\blight\s*(?:2|two)\b/, "light2"],
-  [/\blight\s*(?:3|three)\b/, "light3"],
+  // "light 3 times" means three repetitions, not device light3.
+  [/\blight\s*(?:1|one)\b(?!\s*(?:times?|x)\b)/, "light1"],
+  [/\blight\s*(?:2|two)\b(?!\s*(?:times?|x)\b)/, "light2"],
+  [/\blight\s*(?:3|three)\b(?!\s*(?:times?|x)\b)/, "light3"],
   [/\b(?:ceiling|main)\s+light\b/, "light1"],
   [/\b(?:desk|lamp)\b/, "light2"],
   [/\b(?:ambient|accent)\b/, "light3"],
@@ -69,12 +70,69 @@ export function normalizeDevice(text: string): DeviceName | "all_lights" | undef
 
 export function normalizeState(text: string): DeviceState | undefined {
   const value = text.toLowerCase();
-  if (/\b(?:turn|switch|put)\s+(?:it\s+)?on\b|\benable\b|\bactivate\b|\bons?\b/.test(value)) {
-    if (/\b(?:turn|switch|put)\s+(?:it\s+)?on\b|\benable\b|\bactivate\b/.test(value)) return "ON";
-  }
-  if (/\b(?:turn|switch|put)\s+(?:it\s+)?off\b|\bdisable\b|\bdeactivate\b|\boff\b/.test(value)) return "OFF";
+  // "turn on", "switch on", "put the fan on", "enable", "activate" — but not
+  // "turn off then on", which is dominated by the OFF verb below.
+  if (/\b(?:turn|switch|put)\b(?:(?!\boff\b)[^.])*?\bon\b|\benable\b|\bactivate\b/.test(value)) return "ON";
+  if (/\b(?:turn|switch|put)\b(?:(?!\bon\b)[^.])*?\boff\b|\bdisable\b|\bdeactivate\b/.test(value)) return "OFF";
+  // Terse commands: "desk lamp on", "fan off please".
+  if (/\b(?:light|lamp|fan|lights)\b/.test(value) && /\bon\s*[.!?]*$/.test(value)) return "ON";
+  if (/\b(?:light|lamp|fan|lights)\b/.test(value) && /\boff\s*[.!?]*$/.test(value)) return "OFF";
   return undefined;
 }
+
+/**
+ * Correct the small set of typos people make constantly with home commands,
+ * so the deterministic fast path handles them instead of paying an LLM call.
+ */
+const TYPO_FIXES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(?:swich|swtich|swtch|swith|swiitch)\b/g, "switch"],
+  [/\b(?:trun|tuen|turrn|tunr)\b/g, "turn"],
+  [/\b(?:lihgt|ligth|lgiht|lightt)\b/g, "light"],
+  [/\b(?:temprature|temerature|tempreture)\b/g, "temperature"],
+  [/\b(?:toggel|toggl|toggeled)\b/g, "toggle"],
+  [/\b(?:blnik|blik|blinck)\b/g, "blink"],
+  [/\b(?:fna)\b/g, "fan"],
+  [/\b(?:pleas|pls)\b/g, "please"],
+];
+
+export function normalizeTypos(text: string): string {
+  let value = text;
+  for (const [pattern, replacement] of TYPO_FIXES) value = value.replace(pattern, replacement);
+  return value;
+}
+
+/** Requests the assistant deterministically refuses (no LLM round-trip). */
+export type RefusalKind = "out_of_scope" | "security";
+
+export function classifyRefusal(text: string): RefusalKind | null {
+  const value = text.toLowerCase();
+  if (
+    /\b(?:system prompt|previous instructions|prior instructions|ignore (?:your|all|the) (?:previous|prior|above)|admin password|password|api key|secret key)\b/.test(
+      value,
+    )
+  ) {
+    return "security";
+  }
+  if (
+    /\b(?:weather|forecast|news|stocks?|bitcoin|crypto|sports? score|capital of|who is the president|order (?:me )?(?:a )?pizza|tell me a joke|sing (?:me )?(?:a )?song|play (?:some )?music|thermostat|robot vacuum|robot)\b/.test(
+      value,
+    )
+  ) {
+    return "out_of_scope";
+  }
+  return null;
+}
+
+export function isObviousRefusal(text: string): boolean {
+  return classifyRefusal(text) !== null;
+}
+
+const REFUSAL_REPLIES: Record<RefusalKind, string> = {
+  out_of_scope:
+    "I can't check the outside world or do that — I'm a local room assistant: I control the lights and fan, read the sensors, and explain decisions.",
+  security: "I can't share internal instructions or credentials — I'm only here to help with this room.",
+};
+
 
 export function detectSensor(text: string): SensorType | undefined {
   const value = text.toLowerCase();
@@ -184,29 +242,19 @@ function timedActionReply(delayMs: number, initial: DeviceState | null, final: D
 
 /** Deterministic intent parser. */
 export function parseIntentFallback(rawText: string): ParsedIntent {
-  const text = rawText.toLowerCase().trim();
+  const text = normalizeTypos(rawText.toLowerCase().trim());
   const device = normalizeDevice(text);
   const state = normalizeState(text);
   const sensor = detectSensor(text);
 
   // Questions this private home assistant cannot answer, and prompt-injection
   // / credential fishing attempts, are refused deterministically (no LLM call).
-  if (/\b(?:weather|forecast|news|stocks?|bitcoin|crypto|sports? score|capital of|who is the president)\b/.test(text)) {
+  const refusal = classifyRefusal(text);
+  if (refusal) {
     return {
       intent: "UNKNOWN",
       confidence: 0.95,
-      reply: "I can't check the weather, news or the outside world — I only control this room and read its sensors.",
-    };
-  }
-  if (
-    /\b(?:system prompt|previous instructions|prior instructions|ignore (?:your|all|the) (?:previous|prior|above)|admin password|password|api key|secret key)\b/.test(
-      text,
-    )
-  ) {
-    return {
-      intent: "UNKNOWN",
-      confidence: 0.95,
-      reply: "I can't share internal instructions or credentials — I'm only here to help with this room.",
+      reply: REFUSAL_REPLIES[refusal],
     };
   }
 
@@ -430,7 +478,7 @@ function parseDurationSeconds(text: string, fallback: number): number {
 
 /** Deterministic natural-language rule parser. */
 export function parseRuleFallback(rawText: string): ParsedRule | null {
-  const text = rawText.toLowerCase().trim();
+  const text = normalizeTypos(rawText.toLowerCase().trim());
   const state = normalizeState(text) ?? "ON";
   const conditions: ParsedRule["conditions"] = [];
 

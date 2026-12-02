@@ -6,6 +6,7 @@ import {
   type IntentKind,
   type SensorLatestDto,
 } from "@smarthome/shared";
+import { config } from "../config";
 import { rows } from "../db/mysql";
 import { AppError } from "../errors";
 import { logger } from "../logger";
@@ -401,7 +402,7 @@ export async function handleAssistantUtterance(
     "TIMED_EFFECT",
     "SCENE",
   ]);
-  if (source === "llm" && parsed.confidence < 0.55 && COMMAND_INTENTS.has(parsed.intent)) {
+  if (source === "llm" && parsed.confidence < config.LLM_MIN_ACTION_CONFIDENCE && COMMAND_INTENTS.has(parsed.intent)) {
     recordClarification();
     intent.reply =
       "I'm not completely sure I understood that. Could you say it again with the device and the action you want?";

@@ -10,7 +10,7 @@ COMPOSE := docker compose
 
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
         db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
-        assistant-scan assistant-eval sim sim-idle sim-control sim-sensor seed web web-prod \
+        assistant-scan assistant-eval explanation-eval sim sim-idle sim-control sim-sensor seed web web-prod \
         stt tts voice-test offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave
 
 help: ## Show available commands
@@ -130,6 +130,9 @@ assistant-scan: ## Natural-language assistant regression scan (timers, status, s
 
 assistant-eval: ## Golden-set intent evaluation (accuracy, fast-path ratio, latency)
 	cd backend && pnpm exec tsx src/tools/assistant-eval.ts
+
+explanation-eval: ## Explanation grounding evaluation (evidence, attribution, refusals)
+	cd backend && pnpm exec tsx src/tools/explanation-eval.ts
 
 stt: ## Transcribe an audio file: make stt FILE=recording.wav
 	./scripts/stt.sh "$(FILE)"

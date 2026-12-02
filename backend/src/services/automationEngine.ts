@@ -69,6 +69,11 @@ class AutomationEngine {
   private timer: NodeJS.Timeout | null = null;
   private evaluating = false;
 
+  /** Read-only snapshot of currently loaded rules (diagnostics, guardrails). */
+  listLoadedRules(): readonly AutomationRuleDto[] {
+    return this.rules;
+  }
+
   start(): void {
     void this.reload();
     this.timer = setInterval(() => {

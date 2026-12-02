@@ -58,6 +58,11 @@ const envSchema = z.object({
     .string()
     .default("true")
     .transform((v) => v.toLowerCase() === "true" || v === "1"),
+  /**
+   * Minimum LLM confidence for executing a command/scene/timer. Below this the
+   * assistant asks a clarifying question instead of acting on a guess.
+   */
+  LLM_MIN_ACTION_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.65),
   STT_SCRIPT: z.string().default("scripts/stt.sh"),
   TTS_SCRIPT: z.string().default("scripts/tts.sh"),
   VOICE_TIMEOUT_MS: z.coerce.number().int().default(60_000),
