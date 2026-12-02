@@ -8,6 +8,7 @@
     "start": "tsx src/index.ts",
     "simulate": "tsx src/tools/simulator.ts",
     "typecheck": "tsc --noEmit",
+    "test:unit": "node --import tsx --test src/tests/*.test.ts",
     "seed:influx": "tsx src/tools/seed-influx.ts",
     "api:smoke": "tsx src/tools/api-smoke.ts",
     "ai:smoke": "tsx src/tools/ai-smoke.ts",
