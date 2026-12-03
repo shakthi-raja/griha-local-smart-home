@@ -377,28 +377,36 @@ export type AssistantPhaseHandler = (phase: AssistantPhase) => void;
  * Parse and execute one utterance. `onPhase` is an optional progress hook used
  * by POST /api/assistant/stream: it reports "understanding" before the intent
  * is parsed, "executing" once the intent is known and about to run, and
- * "explaining" before the slow LLM explainability path.
+ * "explaining" before the slow LLM explainability path. `signal` is optional
+ * and carries the client-disconnect signal from the SSE route through every
+ * slow step (intent model call, explain model call, repeated utterances) so a
+ * cancelled request is actually cancelled and never produces a reply.
  */
 export async function handleAssistantUtterance(
   rawText: string,
   sessionId?: string,
   depth = 0,
   onPhase?: AssistantPhaseHandler,
+  signal?: AbortSignal,
 ): Promise<AssistantIntentDto> {
   const started = Date.now();
   const text = rawText.trim().slice(0, 500);
   if (text.length === 0) throw AppError.badRequest("text must not be empty");
+  signal?.throwIfAborted();
 
   onPhase?.("understanding");
   const followUp = resolveFollowUp(text, sessionId, depth);
   if (followUp && "repeat" in followUp) {
     // The nested call re-runs the whole pipeline; keep its phases quiet so the
     // client sees one continuous understanding -> reply sequence.
-    const repeated = await handleAssistantUtterance(followUp.repeat, sessionId, depth + 1);
+    const repeated = await handleAssistantUtterance(followUp.repeat, sessionId, depth + 1, undefined, signal);
     return { ...repeated, latency_ms: Date.now() - started };
   }
 
-  const parsedResult = followUp ?? (await parseUserIntent(text));
+  const parsedResult = followUp ?? (await parseUserIntent(text, signal));
+  // The model call rejects on abort, but a fast/cached parse can race the
+  // cancellation: never execute a command the client already gave up on.
+  signal?.throwIfAborted();
   const { parsed, source } = parsedResult;
   const parseLatency = "latencyMs" in parsedResult ? parsedResult.latencyMs : 0;
   const intent: AssistantIntentDto = {
@@ -639,6 +647,7 @@ export async function handleAssistantUtterance(
         const result = await explainQuestion({
           question: text,
           deviceHint: parsed.device && parsed.device !== "all_lights" ? parsed.device : undefined,
+          signal,
         });
         intent.reply = result.answer;
         intent.device = parsed.device === "all_lights" ? "all_lights" : parsed.device && isDeviceName(parsed.device) ? parsed.device : undefined;
@@ -662,6 +671,9 @@ export async function handleAssistantUtterance(
         break;
     }
   } catch (err) {
+    // Cancellation is expected control flow: let the route stop quietly
+    // instead of recording an assistant failure / wrapping it in an AppError.
+    if (signal?.aborted) throw err;
     recordAssistantError(parsed.intent);
     if (err instanceof AppError) throw err;
     logger.error({ err, intent: parsed.intent }, "Assistant intent execution failed");

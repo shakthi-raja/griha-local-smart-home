@@ -249,7 +249,12 @@ function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
   }
 }
 
-export async function parseUserIntent(text: string): Promise<IntentParseResult> {
+/**
+ * Parse one utterance into an intent. `signal` is optional: when supplied (the
+ * streaming assistant passes the client-disconnect signal) it is forwarded to
+ * the local model call so a cancelled request cancels the in-flight HTTP call.
+ */
+export async function parseUserIntent(text: string, signal?: AbortSignal): Promise<IntentParseResult> {
   const fallback: IntentParseResult = {
     parsed: parseIntentFallback(text) as ParsedIntent,
     source: "fallback",
@@ -275,6 +280,7 @@ export async function parseUserIntent(text: string): Promise<IntentParseResult> 
       schema: intentSchema,
       numPredict: 130,
       timeoutMs: 25_000,
+      signal,
     });
     const normalized = normalizeIntent(result.data, text);
     if (!normalized) {
@@ -283,6 +289,9 @@ export async function parseUserIntent(text: string): Promise<IntentParseResult> 
     }
     return { parsed: normalized, source: "llm", latencyMs: result.latencyMs };
   } catch (err) {
+    // A caller abort is deliberate; do not degrade to the deterministic parser
+    // (the streaming route must stop, not execute a guessed fallback intent).
+    if (signal?.aborted) throw err;
     logger.warn({ err }, "LLM intent parsing failed - using fallback");
     return { ...fallback, latencyMs: 0 };
   }

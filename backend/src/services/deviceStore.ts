@@ -71,18 +71,28 @@ class DeviceStore {
     return this.devices.get(device);
   }
 
+  private toDtoEntry(entry: DeviceEntry): DeviceDto {
+    return {
+      device: entry.key,
+      name: entry.name,
+      type: entry.type,
+      state: entry.state,
+      online: entry.online,
+      last_seen_at: entry.lastSeenAt?.toISOString() ?? null,
+      controller: entry.controller,
+    };
+  }
+
   list(): DeviceDto[] {
     return [...this.devices.values()]
       .sort((a, b) => (ORDER.get(a.key) ?? 99) - (ORDER.get(b.key) ?? 99))
-      .map((entry) => ({
-        device: entry.key,
-        name: entry.name,
-        type: entry.type,
-        state: entry.state,
-        online: entry.online,
-        last_seen_at: entry.lastSeenAt?.toISOString() ?? null,
-        controller: entry.controller,
-      }));
+      .map((entry) => this.toDtoEntry(entry));
+  }
+
+  /** Single-device DTO for realtime pushes; undefined when unknown/not loaded. */
+  toDto(device: string): DeviceDto | undefined {
+    const entry = this.get(device);
+    return entry ? this.toDtoEntry(entry) : undefined;
   }
 
   /** Returns the previous state when it changed. */
@@ -107,13 +117,20 @@ class DeviceStore {
     entry.lastSeenAt = lastSeenAt;
   }
 
-  setBoardOnline(boardId: string, online: boolean): void {
+  /**
+   * Mark every device controlled by a board online/offline. Returns the DTOs
+   * whose online flag actually changed, so callers (realtime push) can emit
+   * only real transitions instead of one frame per heartbeat.
+   */
+  setBoardOnline(boardId: string, online: boolean): DeviceDto[] {
+    const changed: DeviceEntry[] = [];
     for (const entry of this.devices.values()) {
-      if (entry.controller === boardId) {
-        entry.online = online;
-        if (online) entry.lastSeenAt = new Date();
-      }
+      if (entry.controller !== boardId) continue;
+      if (entry.online !== online) changed.push(entry);
+      entry.online = online;
+      if (online) entry.lastSeenAt = new Date();
     }
+    return changed.map((entry) => this.toDtoEntry(entry));
   }
 
   touch(device: DeviceName): void {

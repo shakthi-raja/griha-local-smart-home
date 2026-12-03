@@ -3,6 +3,7 @@ import {
   isDeviceState,
   parseTopic,
   type DeviceAck,
+  type DeviceDto,
   type DeviceState,
   type DeviceStateMessage,
   type SensorSnapshot,
@@ -11,6 +12,7 @@ import { config } from "../config";
 import { exec } from "../db/mysql";
 import { writeSensorSnapshot } from "../db/influx";
 import { logger } from "../logger";
+import { publishRealtime } from "../realtime/bus";
 import { automationEngine } from "../services/automationEngine";
 import { deviceStore } from "../services/deviceStore";
 import { logEvent } from "../services/eventService";
@@ -19,6 +21,24 @@ import { setOverride } from "../services/overrideService";
 import { sensorStore } from "../services/sensorStore";
 
 // ---------------------------------------------------------------- helpers
+/**
+ * Push fresh device DTOs to connected dashboards. Best-effort: the bus never
+ * throws and a stream write failure is isolated inside the stream route, so
+ * this cannot break MQTT message handling.
+ */
+function publishDevices(devices: readonly DeviceDto[]): void {
+  if (devices.length === 0) return;
+  const at = new Date().toISOString();
+  for (const device of devices) {
+    publishRealtime({ type: "device", at, device });
+  }
+}
+
+/** Push the merged sensor view after a snapshot/occupancy update (best-effort). */
+function publishSensors(): void {
+  publishRealtime({ type: "sensors", at: new Date().toISOString(), sensors: sensorStore.toDto() });
+}
+
 function asObject(raw: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -52,10 +72,12 @@ async function markBoardSeen(boardId: string | undefined, online = true, fw?: st
         WHERE board_id = ?`,
       [online ? 1 : 0, fw ?? null, boardId],
     );
-    deviceStore.setBoardOnline(boardId, online);
     if (online) {
       await exec(`UPDATE devices SET last_seen_at = NOW(3) WHERE controller_board_id = ?`, [boardId]);
     }
+    // Only real online/offline transitions are pushed: heartbeats arrive every
+    // 30 s and must not spam the dashboard with no-op device frames.
+    publishDevices(deviceStore.setBoardOnline(boardId, online));
   } catch (err) {
     logger.warn({ err, boardId }, "Could not update board last-seen");
   }
@@ -95,6 +117,7 @@ async function handleSensorSnapshot(payload: Record<string, unknown>): Promise<v
   }
 
   sensorStore.apply(snapshot);
+  publishSensors();
   writeSensorSnapshot(snapshot, new Date());
   await markBoardSeen(deviceId, true);
   await automationEngine.evaluate();
@@ -105,6 +128,7 @@ async function handleMotion(payload: Record<string, unknown>): Promise<void> {
   if (value === undefined) return;
   const deviceId = asString(payload.device_id);
   sensorStore.setOccupancy(value);
+  publishSensors();
   await markBoardSeen(deviceId, true);
   await logEvent({
     type: "motion",
@@ -217,7 +241,9 @@ async function handleDeviceState(payload: Record<string, unknown>): Promise<void
   // Boards report their real relay state on boot. That is not a manual
   // change and must not create an automation-blocking override.
   const isBootReport = payload.boot === true;
-  const previous = deviceStore.get(device)?.state ?? null;
+  const previousEntry = deviceStore.get(device);
+  const previous = previousEntry?.state ?? null;
+  const wasOnline = previousEntry?.online ?? false;
 
   deviceStore.applyState(device, state, { online: true, lastSeenAt: new Date() });
 
@@ -230,6 +256,13 @@ async function handleDeviceState(payload: Record<string, unknown>): Promise<void
     );
   } catch (err) {
     logger.warn({ err, device }, "Could not persist device state");
+  }
+
+  // Push the new device DTO on a real state change or an offline->online
+  // transition; a retransmitted identical state is not worth a frame.
+  if (previous !== state || !wasOnline) {
+    const dto = deviceStore.toDto(device);
+    if (dto) publishDevices([dto]);
   }
 
   if (previous !== state) {
@@ -281,7 +314,9 @@ async function handleDeviceStatus(payload: Record<string, unknown>): Promise<voi
   } catch {
     /* non-critical */
   }
-  deviceStore.setBoardOnline(deviceId, online);
+  // markBoardSeen already pushes the transition; this covers the case where the
+  // boards UPDATE failed but the device rows were still updated.
+  publishDevices(deviceStore.setBoardOnline(deviceId, online));
 }
 
 async function handleAck(payload: Record<string, unknown>): Promise<void> {

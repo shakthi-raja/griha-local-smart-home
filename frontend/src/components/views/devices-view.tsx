@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
+import { useLiveStream } from "@/lib/use-live-stream";
+import type { LiveStreamStatus } from "@/lib/use-live-stream";
 import { useToast } from "@/components/ui/toast";
 import {
   Badge,
@@ -77,17 +79,79 @@ const SCENES: Scene[] = [
   },
 ];
 
+/**
+ * Polling is now a slow reconciliation fallback for when `/api/stream` is
+ * unavailable (backend predates the route) or a live event was missed.
+ */
+const RECONCILE_MS = 60_000;
+const ACTION_LIMIT = 12;
+
+/** Apply one `device` delta to the REST-loaded device list. */
+function patchDevice(previous: DeviceDto[] | undefined, patch: DeviceDto): DeviceDto[] {
+  if (!previous) return [patch];
+  return previous.map((device) => (device.device === patch.device ? { ...device, ...patch } : device));
+}
+
+/** Upsert an `action` delta: new rows go on top, status changes update in place. */
+function upsertAction(previous: ActionDto[] | undefined, action: ActionDto): ActionDto[] {
+  const list = previous ?? [];
+  const index = list.findIndex((item) =>
+    action.action_id > 0
+      ? item.action_id === action.action_id
+      : item.command_id === action.command_id && item.device === action.device,
+  );
+  const next =
+    index === -1 ? [action, ...list] : list.map((item, position) => (position === index ? action : item));
+  return next.slice(0, ACTION_LIMIT);
+}
+
+/** Unobtrusive connection state: push updates, reconnecting, or polling. */
+function LiveIndicator({ status }: { status: LiveStreamStatus }) {
+  const live = status === "live";
+  const tone = live ? "sage" : status === "paused" ? "straw" : "neutral";
+  const label = live ? "Live" : status === "paused" ? "Paused" : status === "connecting" ? "Connecting" : "Polling";
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 text-2xs font-medium text-subtle"
+      title={
+        live
+          ? "Streaming updates from the local server over Server-Sent Events"
+          : status === "paused"
+            ? "Live stream paused while this tab is hidden"
+            : "No live stream — refreshing from the REST API every 60 s"
+      }
+    >
+      <StatusDot tone={tone} pulse={live} />
+      {label}
+    </span>
+  );
+}
+
 export function DevicesView() {
   const { show: showToast } = useToast();
   const [pending, setPending] = useState<DeviceName[]>([]);
   const [activeScene, setActiveScene] = useState<string | null>(null);
 
-  const devicesQuery = useApiData("devices-list", () => api.devices(), { refreshMs: 10_000 });
-  const actionsQuery = useApiData("devices-actions", () => api.actions(12), { refreshMs: 10_000 });
-  const latestQuery = useApiData("devices-latest", () => api.latestSensors(), { refreshMs: 10_000 });
+  const devicesQuery = useApiData("devices-list", () => api.devices(), { refreshMs: RECONCILE_MS });
+  const actionsQuery = useApiData("devices-actions", () => api.actions(ACTION_LIMIT), { refreshMs: RECONCILE_MS });
+  const latestQuery = useApiData("devices-latest", () => api.latestSensors(), { refreshMs: RECONCILE_MS });
 
   const { setData: setDevices } = devicesQuery;
   const { setData: setActions } = actionsQuery;
+  const { setData: setLatest } = latestQuery;
+
+  // One live connection: the opening `snapshot` overwrites state after every
+  // reconnect, then deltas patch it in place — no refetch, no loading flicker.
+  const live = useLiveStream({
+    onSnapshot: (snapshot) => {
+      setDevices(snapshot.devices);
+      setLatest(snapshot.sensors);
+      setActions(snapshot.actions.slice(0, ACTION_LIMIT));
+    },
+    onDevice: (device) => setDevices((previous) => patchDevice(previous, device)),
+    onSensors: (sensors) => setLatest(sensors),
+    onAction: (action) => setActions((previous) => upsertAction(previous, action)),
+  });
 
   const devices = devicesQuery.data ?? [];
   const actions = actionsQuery.data ?? [];
@@ -165,7 +229,9 @@ export function DevicesView() {
       <PageHeader
         title="Devices"
         lead="Three lights and a ceiling fan on the local MQTT broker. Commands are published by the server and acknowledged by the ESP32 — the UI shows a real pending state until that acknowledgement arrives."
-      />
+      >
+        <LiveIndicator status={live.status} />
+      </PageHeader>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <Panel className="lg:col-span-7">

@@ -1,5 +1,6 @@
 import { exec, rows } from "../db/mysql";
 import { logger } from "../logger";
+import { publishRealtime } from "../realtime/bus";
 import { deviceStore } from "./deviceStore";
 
 /**
@@ -30,8 +31,14 @@ export async function sweepStaleBoards(staleSeconds: number): Promise<number> {
           AND (last_seen_at IS NULL OR last_seen_at < NOW(3) - INTERVAL ? SECOND)`,
       [staleSeconds],
     );
+    // Push the real offline transitions (the DB trigger already worked out
+    // which devices belong to each board, but does not notify the bus).
     for (const board of stale) {
-      deviceStore.setBoardOnline(board.board_id, false);
+      const offlineDevices = deviceStore.setBoardOnline(board.board_id, false);
+      const at = new Date().toISOString();
+      for (const device of offlineDevices) {
+        publishRealtime({ type: "device", at, device });
+      }
     }
     logger.warn(
       { boardsMarkedOffline: stale.length, boards: stale.map((board) => board.board_id) },

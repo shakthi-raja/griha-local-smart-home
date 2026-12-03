@@ -24,6 +24,8 @@ import type {
   ExplainStreamEvent,
   HealthDto,
   ListResponse,
+  RealtimeEvent,
+  RealtimeSnapshot,
   RuleEvaluationDto,
   SensorHistoryDto,
   SensorLatestDto,
@@ -994,6 +996,249 @@ export async function streamAssistant(
     errorMessage: (event) => (event.type === "error" ? event.message : null),
     terminalHint: "the assistant reply",
   });
+}
+
+/* -------------------------------------------------------------- realtime */
+
+/**
+ * Live dashboard push over Server-Sent Events (`GET /api/stream`,
+ * contract: @smarthome/shared realtime.ts).
+ *
+ * The server sends one full `snapshot` immediately after connect, then small
+ * `device` / `sensors` / `action` / `event` deltas plus a `heartbeat` every 30 s
+ * (and `: keep-alive` comments while idle). Unlike the request-scoped AI
+ * streams above, this connection is long-lived and request-free, so the promise
+ * resolves only when the caller aborts or the connection closes — it never
+ * rejects.
+ *
+ * The endpoint may not exist yet on a running backend (404), the response may
+ * not be `text/event-stream`, or the network may be down: all of those resolve
+ * as `offline` without throwing, which lets the dashboard silently keep using
+ * its existing REST polling fallback.
+ */
+export type RealtimeStreamStatus = "connecting" | "live" | "offline";
+
+export interface RealtimeStreamHandlers {
+  onEvent: (event: RealtimeEvent) => void;
+  /** Lifecycle: `connecting` before each attempt, `offline` on drop/abort. */
+  onStatus?: (status: RealtimeStreamStatus) => void;
+  /** Abort to close the stream; the returned promise then resolves. */
+  signal?: AbortSignal;
+}
+
+/** Enough for a slow local proxy to answer, short enough to retry promptly. */
+const REALTIME_CONNECT_TIMEOUT_MS = 10_000;
+/**
+ * The server writes a `: keep-alive` comment every 10 s and a typed
+ * `heartbeat` every 30 s, so a socket that has been silent this long is dead
+ * even if no FIN ever arrived; aborting lets the hook reconnect and resync.
+ */
+const REALTIME_IDLE_TIMEOUT_MS = 45_000;
+
+/**
+ * Reuses the SSE conventions of `consumeEventStream`: `event:`/`data:` lines,
+ * blank-line commit, `:` comments ignored, a `type` field accepted when the
+ * server omits the named event. Extra types and malformed frames are skipped
+ * for forward compatibility — a live feed must never take the page down, and
+ * the next `snapshot` re-synchronises everything anyway.
+ */
+function parseRealtimeEvent(eventName: string, payload: unknown, malformed: boolean): RealtimeEvent | null {
+  if (malformed) return null;
+  const data = streamObject(payload) ?? {};
+  const at = typeof data.at === "string" && data.at.length > 0 ? data.at : new Date().toISOString();
+  switch (streamEventType(eventName, data)) {
+    case "snapshot": {
+      const { devices, actions, events } = data;
+      const sensors = streamObject(data.sensors);
+      if (!Array.isArray(devices) || !Array.isArray(actions) || !Array.isArray(events) || !sensors) return null;
+      return {
+        type: "snapshot",
+        at,
+        devices: devices as RealtimeSnapshot["devices"],
+        sensors: sensors as unknown as SensorLatestDto,
+        actions: actions as RealtimeSnapshot["actions"],
+        events: events as RealtimeSnapshot["events"],
+      };
+    }
+    case "device": {
+      const device = streamObject(data.device);
+      if (!device) return null;
+      return { type: "device", at, device: device as unknown as DeviceDto };
+    }
+    case "sensors": {
+      const sensors = streamObject(data.sensors);
+      if (!sensors) return null;
+      return { type: "sensors", at, sensors: sensors as unknown as SensorLatestDto };
+    }
+    case "action": {
+      const action = streamObject(data.action);
+      if (!action) return null;
+      return { type: "action", at, action: action as unknown as ActionDto };
+    }
+    case "event": {
+      const event = streamObject(data.event);
+      if (!event) return null;
+      return { type: "event", at, event: event as unknown as EventDto };
+    }
+    case "heartbeat":
+      return { type: "heartbeat", at };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Opens one live dashboard stream and keeps it open until aborted or closed.
+ *
+ * Resolves (never rejects) once the connection ends. Statuses reported:
+ * `connecting` immediately, `live` once the SSE headers are accepted, and
+ * `offline` when the endpoint is unavailable or the stream ends, so the caller
+ * can reconnect with backoff and fall back to polling in the meantime.
+ */
+export async function openRealtimeStream(handlers: RealtimeStreamHandlers): Promise<void> {
+  const { onEvent, onStatus, signal } = handlers;
+  const report = (status: RealtimeStreamStatus): void => {
+    try {
+      onStatus?.(status);
+    } catch {
+      // A broken status listener must not affect the transport.
+    }
+  };
+
+  if (FORCE_MOCK || typeof window === "undefined" || signal?.aborted) {
+    report("offline");
+    return;
+  }
+  report("connecting");
+
+  const controller = new AbortController();
+  const forwardAbort = (): void => controller.abort();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  let connectTimer: number | undefined = window.setTimeout(() => controller.abort(), REALTIME_CONNECT_TIMEOUT_MS);
+  let idleTimer: number | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  try {
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/api/stream`, {
+        method: "GET",
+        headers: { accept: "text/event-stream" },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    } catch {
+      report("offline"); // Network error, timeout or aborted caller: keep polling.
+      return;
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!response.ok || !contentType.includes("text/event-stream") || !response.body) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // The body is already unreadable — nothing to release.
+      }
+      report("offline"); // A 404 means this backend predates the stream route.
+      return;
+    }
+
+    window.clearTimeout(connectTimer);
+    connectTimer = undefined;
+    const armIdleWatchdog = (): void => {
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => controller.abort(), REALTIME_IDLE_TIMEOUT_MS);
+    };
+    report("live");
+    reader = response.body.getReader();
+    armIdleWatchdog();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventName = "";
+    let dataLines: string[] = [];
+
+    const dispatch = (): void => {
+      if (dataLines.length === 0) {
+        eventName = "";
+        return;
+      }
+      const raw = dataLines.join("\n");
+      const name = eventName || "message";
+      eventName = "";
+      dataLines = [];
+      let payload: unknown = null;
+      let malformed = false;
+      if (raw.trim().length > 0) {
+        try {
+          payload = JSON.parse(raw) as unknown;
+        } catch {
+          malformed = true;
+        }
+      }
+      const event = parseRealtimeEvent(name, payload, malformed);
+      if (event === null) return; // Unknown/malformed frames are skipped.
+      try {
+        onEvent(event);
+      } catch {
+        // A consumer error is not a transport error; keep the feed alive.
+      }
+    };
+
+    const handleLine = (line: string): void => {
+      if (line === "") {
+        dispatch(); // A blank line commits the current event.
+        return;
+      }
+      if (line.startsWith(":")) return; // SSE comment / keep-alive
+      const separator = line.indexOf(":");
+      const field = separator === -1 ? line : line.slice(0, separator);
+      let value = separator === -1 ? "" : line.slice(separator + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") eventName = value;
+      else if (field === "data") dataLines.push(value);
+      // `id` / `retry` carry no meaning for a single shared feed.
+    };
+
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        armIdleWatchdog(); // Any bytes (event, heartbeat or keep-alive comment) count.
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let newline = buffer.indexOf("\n");
+        while (newline !== -1) {
+          let line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line.endsWith("\r")) line = line.slice(0, -1);
+          handleLine(line);
+          newline = buffer.indexOf("\n");
+        }
+      }
+      // Be forgiving about a server that closes without the final blank line.
+      buffer += decoder.decode();
+      if (buffer.length > 0) {
+        handleLine(buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer);
+        dispatch();
+      }
+    } catch {
+      // Aborted or interrupted: the caller reconnects and resynchronises.
+    }
+    report("offline");
+  } catch {
+    // Never let a background feed surface an error to the page.
+    report("offline");
+  } finally {
+    window.clearTimeout(connectTimer);
+    window.clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", forwardAbort);
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream is already closed.
+      }
+    }
+  }
 }
 
 export type Api = typeof api;

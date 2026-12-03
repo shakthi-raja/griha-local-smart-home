@@ -14,11 +14,36 @@ import { exec, pool, rows } from "../db/mysql";
 import { AppError } from "../errors";
 import { logger } from "../logger";
 import { publishJson } from "../mqtt/client";
+import { publishRealtime } from "../realtime/bus";
 import { deviceStore } from "./deviceStore";
 import { logEvent } from "./eventService";
+import { fetchActionDetail } from "./historyService";
 import { setOverride } from "./overrideService";
 
 const topics = createTopics(config.ROOM);
+
+// ------------------------------------------------------- realtime push helpers
+/**
+ * Push the current DB view of one action to connected dashboards. Best-effort
+ * by design: the realtime feed is a UX optimisation and must never fail a
+ * command, so any lookup/emit error is only logged.
+ */
+async function publishActionEvent(actionId: number): Promise<void> {
+  try {
+    const detail = await fetchActionDetail(actionId);
+    if (!detail) return;
+    publishRealtime({ type: "action", at: new Date().toISOString(), action: detail.action });
+  } catch (err) {
+    logger.warn({ err, actionId }, "Could not publish realtime action frame");
+  }
+}
+
+/** Push one device's server-side view (state/online) to connected dashboards. */
+function publishDeviceEvent(device: string): void {
+  const dto = deviceStore.toDto(device);
+  if (!dto) return;
+  publishRealtime({ type: "device", at: new Date().toISOString(), device: dto });
+}
 
 export interface CommandOutcome {
   device: DeviceName;
@@ -104,6 +129,10 @@ export async function sendCommand(options: SendCommandOptions): Promise<{
       throw AppError.serviceUnavailable("Could not record the command");
     }
 
+    // The dashboard shows the command as pending immediately, then updates it
+    // when the ack/ERROR/TIMEOUT frame for the same action_id arrives.
+    await publishActionEvent(actionId);
+
     try {
       await publishJson(topics.deviceSet(device), {
         command_id: commandId,
@@ -122,6 +151,8 @@ export async function sendCommand(options: SendCommandOptions): Promise<{
           WHERE action_id = ? AND execution_status = 'PENDING'`,
         [actionId],
       );
+      await publishActionEvent(actionId);
+      publishDeviceEvent(device);
       outcomes.push({
         device,
         deduped: false,
@@ -212,11 +243,13 @@ export async function handleDeviceAck(ack: DeviceAck): Promise<void> {
       WHERE action_id = ? AND execution_status = 'PENDING'`,
     [status, resultingState, status === "ERROR" ? (ack.error ?? "DEVICE_ERROR") : null, action.action_id],
   );
+  await publishActionEvent(action.action_id);
 
   if (status === "OK") {
     const device = action.device_key;
     if (isDeviceName(device)) {
       deviceStore.applyState(device, resultingState, { online: true, lastSeenAt: new Date() });
+      publishDeviceEvent(device);
 
       // A user-initiated change (dashboard or voice) becomes a manual override
       // only once the device has actually acknowledged it, so failed commands
@@ -243,7 +276,20 @@ export async function handleDeviceAck(ack: DeviceAck): Promise<void> {
 /** Mark commands that never produced an ack as TIMEOUT (runs every few seconds). */
 export async function sweepTimedOutActions(): Promise<void> {
   try {
+    // The procedure only reports a row count, so select the same candidates
+    // first: dashboards need the TIMEOUT ActionDto (action_id) as well as the
+    // event row the DB trigger writes.
+    const candidates = await rows<{ action_id: number }>(
+      `SELECT action_id
+         FROM device_actions
+        WHERE execution_status = 'PENDING'
+          AND requested_at < NOW(3) - INTERVAL ? SECOND`,
+      [config.COMMAND_TIMEOUT_SECONDS],
+    );
     await pool.query("CALL sp_expire_pending_actions(?)", [config.COMMAND_TIMEOUT_SECONDS]);
+    for (const candidate of candidates) {
+      await publishActionEvent(candidate.action_id);
+    }
   } catch (err) {
     logger.warn({ err }, "Pending-action sweep failed");
   }

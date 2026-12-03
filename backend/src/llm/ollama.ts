@@ -43,6 +43,12 @@ export interface ChatOptions {
   temperature?: number;
   numPredict?: number;
   timeoutMs?: number;
+  /**
+   * Aborted when the caller goes away (e.g. an SSE client disconnect). It is
+   * forwarded to `fetch`, so an in-flight generation is actually cancelled
+   * instead of merely ignored.
+   */
+  signal?: AbortSignal;
 }
 
 export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult> {
@@ -67,26 +73,43 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
   };
 
   const started = Date.now();
+  // Both the request deadline and a caller disconnect must stop the fetch.
+  // Composing the two signals keeps the existing timeout translation intact
+  // while letting a cancelled request kill the in-flight HTTP call.
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 60_000);
+  const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
+  const abortError = (): OllamaError => new OllamaError("aborted", "Ollama call aborted by the caller");
   let response: Response;
   try {
     response = await fetch(`${config.OLLAMA_URL}/api/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
+      signal,
     });
   } catch (err) {
+    if (options.signal?.aborted) throw abortError();
     const message = err instanceof Error ? err.message : String(err);
     const kind: OllamaFailureKind = message.toLowerCase().includes("timeout") ? "timeout" : "unreachable";
     throw new OllamaError(kind, `Ollama is not reachable at ${config.OLLAMA_URL}: ${message}`);
   }
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
+    const text = await response.text().catch((err: unknown) => {
+      if (options.signal?.aborted) throw abortError();
+      return "";
+    });
     throw new OllamaError("http", `Ollama HTTP ${response.status}: ${text.slice(0, 300)}`);
   }
 
-  const data = (await response.json()) as ChatResponse;
+  let data: ChatResponse;
+  try {
+    data = (await response.json()) as ChatResponse;
+  } catch (err) {
+    // The caller can abort while the response body is still being read.
+    if (options.signal?.aborted) throw abortError();
+    throw err;
+  }
   const content = data.message?.content ?? "";
   const latencyMs = Date.now() - started;
   logger.debug(
@@ -282,6 +305,8 @@ export async function ollamaJson<T>(options: {
   numPredict?: number;
   timeoutMs?: number;
   retries?: number;
+  /** Aborted when the caller goes away; forwarded to the HTTP call so it cancels. */
+  signal?: AbortSignal;
 }): Promise<{ data: T; latencyMs: number; raw: string }> {
   const retries = options.retries ?? 1;
   let lastProblem = "";
@@ -306,6 +331,7 @@ export async function ollamaJson<T>(options: {
       formatSchema,
       numPredict: options.numPredict,
       timeoutMs: options.timeoutMs,
+      signal: options.signal,
     });
     const parsed = extractJson(result.content);
     if (parsed !== null) {

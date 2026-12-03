@@ -42,6 +42,12 @@ export interface ExplainOptions {
   question: string;
   actionId?: number;
   deviceHint?: string;
+  /**
+   * Aborted when the caller goes away (the streaming routes pass their SSE
+   * disconnect signal). Forwarded to the local model call so it really cancels.
+   * Non-streaming callers simply omit it.
+   */
+  signal?: AbortSignal;
 }
 
 export interface ExplainOutcome extends ExplainResultDto {
@@ -54,10 +60,8 @@ export interface ExplainOutcome extends ExplainResultDto {
 /** SSE event sink for {@link explainQuestionStream}. */
 export type ExplainStreamHandler = (event: ExplainStreamEvent) => void;
 
-export interface ExplainStreamOptions extends ExplainOptions {
-  /** Aborted when the SSE client disconnects; cancels the model generation. */
-  signal?: AbortSignal;
-}
+/** Streaming options: same as {@link ExplainOptions} (the `signal` cancels generation). */
+export type ExplainStreamOptions = ExplainOptions;
 
 /**
  * In-memory cache for LLM-phrased explanations. Users re-ask the same "why did
@@ -458,6 +462,8 @@ async function gatherExplanation(options: ExplainOptions): Promise<ExplanationLo
 export async function explainQuestion(options: ExplainOptions): Promise<ExplainOutcome> {
   const started = Date.now();
   const lookup = await gatherExplanation(options);
+  // A cancelled caller (streaming assistant path) must not do a model call.
+  options.signal?.throwIfAborted();
   if (lookup.kind === "missing") {
     return {
       question: lookup.question,
@@ -479,6 +485,7 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
         schema: explanationSchema,
         numPredict: 60,
         timeoutMs: 25_000,
+        signal: options.signal,
       });
       const generated = result.data.answer.trim();
       // Grounding guardrail: reject generations that omit the causing rule or
@@ -493,6 +500,9 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
         source = "llm";
       }
     } catch (err) {
+      // Deliberate cancellation must reach the route (which then stops quietly)
+      // instead of being swallowed into a deterministic "success" answer.
+      if (options.signal?.aborted) throw err;
       logger.warn({ err }, "LLM explanation failed - using deterministic explanation");
     }
   }

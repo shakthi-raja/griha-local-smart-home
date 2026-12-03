@@ -6,12 +6,23 @@ import type { ActionDto, DeviceDto, DeviceName, EventDto, HistoryPointDto } from
 import { ArrowRight, SlidersHorizontal, Sparkles } from "lucide-react";
 import { api } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
+import { useLiveStream } from "@/lib/use-live-stream";
+import type { LiveStreamStatus } from "@/lib/use-live-stream";
 import { useToast } from "@/components/ui/toast";
 import { Badge, PageHeader, Panel, PanelHeader, RelativeTime, Skeleton, StatusDot } from "@/components/ui";
 import { RoomMap } from "@/components/room-map";
 import { ActivityFeed, buildActivity, DeviceTile, SensorCard } from "@/components/widgets";
 import { DEVICE_LABELS } from "@/lib/mock-data";
 import { formatNumber, greetingFor } from "@/lib/format";
+
+/**
+ * Polling is now a slow reconciliation fallback for when `/api/stream` is
+ * unavailable (backend predates the route) or a live event was missed; the
+ * stream normally keeps these queries current without refetching.
+ */
+const RECONCILE_MS = 60_000;
+const ACTION_LIMIT = 10;
+const EVENT_LIMIT = 12;
 
 function historyBounds(points: HistoryPointDto[] | undefined): { values: number[]; min: number; max: number; delta: number } | null {
   if (!points || points.length < 2) return null;
@@ -21,15 +32,63 @@ function historyBounds(points: HistoryPointDto[] | undefined): { values: number[
   return { values, min: Math.min(...values), max: Math.max(...values), delta: last - first };
 }
 
+/** Apply one `device` delta to the REST-loaded device list. */
+function patchDevice(previous: DeviceDto[] | undefined, patch: DeviceDto): DeviceDto[] {
+  if (!previous) return [patch];
+  return previous.map((device) => (device.device === patch.device ? { ...device, ...patch } : device));
+}
+
+/** Upsert an `action` delta: new rows go on top, status changes update in place. */
+function upsertAction(previous: ActionDto[] | undefined, action: ActionDto): ActionDto[] {
+  const list = previous ?? [];
+  const index = list.findIndex((item) =>
+    action.action_id > 0
+      ? item.action_id === action.action_id
+      : item.command_id === action.command_id && item.device === action.device,
+  );
+  const next =
+    index === -1 ? [action, ...list] : list.map((item, position) => (position === index ? action : item));
+  return next.slice(0, ACTION_LIMIT);
+}
+
+/** Prepend an `event` delta, de-duplicating by id (the log is append-only). */
+function upsertEvent(previous: EventDto[] | undefined, event: EventDto): EventDto[] {
+  const list = previous ?? [];
+  const rest = event.event_id > 0 ? list.filter((item) => item.event_id !== event.event_id) : list;
+  return [event, ...rest].slice(0, EVENT_LIMIT);
+}
+
+/** Unobtrusive connection state: push updates, reconnecting, or polling. */
+function LiveIndicator({ status }: { status: LiveStreamStatus }) {
+  const live = status === "live";
+  const tone = live ? "sage" : status === "paused" ? "straw" : "neutral";
+  const label = live ? "Live" : status === "paused" ? "Paused" : status === "connecting" ? "Connecting" : "Polling";
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 text-2xs font-medium text-subtle"
+      title={
+        live
+          ? "Streaming updates from the local server over Server-Sent Events"
+          : status === "paused"
+            ? "Live stream paused while this tab is hidden"
+            : "No live stream — refreshing from the REST API every 60 s"
+      }
+    >
+      <StatusDot tone={tone} pulse={live} />
+      {label}
+    </span>
+  );
+}
+
 export function DashboardView() {
   const { show: showToast } = useToast();
   const [greeting, setGreeting] = useState("Welcome back");
   const [pending, setPending] = useState<DeviceName[]>([]);
 
-  const devicesQuery = useApiData("dashboard-devices", () => api.devices(), { refreshMs: 8_000 });
-  const latestQuery = useApiData("dashboard-latest", () => api.latestSensors(), { refreshMs: 5_000 });
-  const actionsQuery = useApiData("dashboard-actions", () => api.actions(10), { refreshMs: 8_000 });
-  const eventsQuery = useApiData("dashboard-events", () => api.events(12), { refreshMs: 10_000 });
+  const devicesQuery = useApiData("dashboard-devices", () => api.devices(), { refreshMs: RECONCILE_MS });
+  const latestQuery = useApiData("dashboard-latest", () => api.latestSensors(), { refreshMs: RECONCILE_MS });
+  const actionsQuery = useApiData("dashboard-actions", () => api.actions(ACTION_LIMIT), { refreshMs: RECONCILE_MS });
+  const eventsQuery = useApiData("dashboard-events", () => api.events(EVENT_LIMIT), { refreshMs: RECONCILE_MS });
   const temperatureHistory = useApiData("dashboard-history-temp", () => api.sensorHistory("temperature", "24h", "5m"));
   const humidityHistory = useApiData("dashboard-history-humidity", () => api.sensorHistory("humidity", "24h", "5m"));
   const brightnessHistory = useApiData("dashboard-history-brightness", () => api.sensorHistory("brightness", "24h", "5m"));
@@ -45,6 +104,23 @@ export function DashboardView() {
 
   const { setData: setDevices } = devicesQuery;
   const { setData: setActions } = actionsQuery;
+  const { setData: setLatest } = latestQuery;
+  const { setData: setEvents } = eventsQuery;
+
+  // One live connection: the opening `snapshot` overwrites state after every
+  // reconnect, then deltas patch it in place — no refetch, no loading flicker.
+  const live = useLiveStream({
+    onSnapshot: (snapshot) => {
+      setDevices(snapshot.devices);
+      setLatest(snapshot.sensors);
+      setActions(snapshot.actions.slice(0, ACTION_LIMIT));
+      setEvents(snapshot.events.slice(0, EVENT_LIMIT));
+    },
+    onDevice: (device) => setDevices((previous) => patchDevice(previous, device)),
+    onSensors: (sensors) => setLatest(sensors),
+    onAction: (action) => setActions((previous) => upsertAction(previous, action)),
+    onEvent: (event) => setEvents((previous) => upsertEvent(previous, event)),
+  });
 
   const occupancy = latest?.occupancy ?? devices.length > 0;
   const onlineCount = devices.filter((device) => device.state === "ON").length;
@@ -135,6 +211,7 @@ export function DashboardView() {
         }
         lead={conditionLine}
       >
+        <LiveIndicator status={live.status} />
         <Link href="/devices" className="btn-quiet">
           <SlidersHorizontal className="h-4 w-4" strokeWidth={1.9} aria-hidden />
           Devices
