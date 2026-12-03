@@ -14,12 +14,14 @@
 --   * events = append-only event log (motion, touch, acks, system)
 --   * rule_evaluations = decision trail (explainability)
 --   * device_overrides = manual overrides that temporarily mute automation
+--   * scheduled_effects = restart-safe journal of running blink/timed effects
 -- =====================================================================
 
 SET NAMES utf8mb4;
 SET time_zone = '+05:30';
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS scheduled_effects;
 DROP TABLE IF EXISTS rule_evaluations;
 DROP TABLE IF EXISTS device_overrides;
 DROP TABLE IF EXISTS events;
@@ -262,4 +264,36 @@ CREATE TABLE device_overrides (
   UNIQUE KEY uq_overrides_device (device_key),
   CONSTRAINT fk_overrides_device FOREIGN KEY (device_key)
     REFERENCES devices (device_key) ON DELETE CASCADE
+) ENGINE = InnoDB;
+
+-- ---------------------------------------------------------------------
+-- Restart-safe journal of running timed effects.
+--
+-- The timer + waiters live in the backend process; this table is the
+-- durable record so a restart does not lose a blink / auto_off / delayed
+-- effect. On boot the backend loads status='running' rows:
+--   * delayed / auto_off with finishes_at <= NOW  -> apply final_state now
+--   * delayed / auto_off with finishes_at >  NOW  -> re-arm with the rest
+--   * blink                                       -> restore saved states
+-- One active job at a time: the newest running row survives recovery,
+-- older orphans are marked failed. effect_id is allocated by the backend
+-- (no AUTO_INCREMENT) so an in-memory id maps 1:1 to its row.
+-- ---------------------------------------------------------------------
+CREATE TABLE scheduled_effects (
+  effect_id      INT UNSIGNED NOT NULL,
+  mode           ENUM('blink','auto_off','delayed') NOT NULL,
+  target         VARCHAR(32) NOT NULL,
+  -- The exact request that produced the effect (cycles/on_ms/off_ms or
+  -- delay_ms/initial_state/final_state/restore) plus the command source.
+  spec           JSON NOT NULL,
+  -- Pre-effect device states for blink, so an interrupted blink can be undone.
+  restore_states JSON NULL,
+  status         ENUM('running','completed','failed','cancelled') NOT NULL DEFAULT 'running',
+  started_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  -- Absolute due time for timed modes; NULL for blink (unknown up front).
+  finishes_at    DATETIME(3) NULL,
+  error          VARCHAR(64) NULL,
+  updated_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (effect_id),
+  KEY idx_scheduled_effects_status (status)
 ) ENGINE = InnoDB;

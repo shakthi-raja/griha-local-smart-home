@@ -45,6 +45,12 @@ const envSchema = z.object({
   ACTION_SWEEP_INTERVAL_MS: z.coerce.number().int().default(3000),
   OVERRIDE_MINUTES: z.coerce.number().int().default(10),
 
+  /** MySQL/Influx data retention. Dev seeds are recent, so 90d keeps them all. */
+  RETENTION_DAYS: z.coerce.number().int().min(1).default(90),
+  RETENTION_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1000).default(6 * 60 * 60 * 1000),
+  /** Bucket retention applied by scripts/influx-retention.sh (0 = keep forever). */
+  INFLUX_RETENTION_DAYS: z.coerce.number().int().min(0).default(90),
+
   OLLAMA_URL: z.string().default("http://127.0.0.1:11434"),
   OLLAMA_MODEL: z.string().default("qwen2.5:3b-instruct"),
   LLM_ENABLED: z

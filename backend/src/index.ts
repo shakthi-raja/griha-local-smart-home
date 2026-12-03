@@ -10,6 +10,8 @@ import { sweepTimedOutActions } from "./services/actionService";
 import { sweepStaleBoards } from "./services/boardService";
 import { automationEngine } from "./services/automationEngine";
 import { deviceStore } from "./services/deviceStore";
+import { restoreScheduledEffects } from "./services/effectService";
+import { startRetentionJob } from "./services/retentionService";
 
 async function main(): Promise<void> {
   logger.info(
@@ -26,6 +28,16 @@ async function main(): Promise<void> {
   }
 
   startMqttClient(handleMqttMessage);
+
+  // Restart recovery: timed effects/blinks that were running when the previous
+  // process stopped are completed, re-armed or safely undone. Waits briefly for
+  // MQTT so an overdue final command is actually delivered; never fatal.
+  try {
+    await restoreScheduledEffects({ waitForMqttMs: 3000 });
+  } catch (err) {
+    logger.error({ err }, "Scheduled-effect restore failed");
+  }
+
   automationEngine.start();
 
   const sweeper = setInterval(() => {
@@ -36,6 +48,9 @@ async function main(): Promise<void> {
   const boardSweeper = setInterval(() => {
     void sweepStaleBoards(config.BOARD_STALE_SECONDS);
   }, config.BOARD_SWEEP_INTERVAL_MS);
+
+  // Old history rows are pruned just after boot and then periodically.
+  const retentionJob = startRetentionJob();
 
   const app = buildServer();
   try {
@@ -56,6 +71,7 @@ async function main(): Promise<void> {
     logger.info({ signal }, "Shutting down");
     clearInterval(sweeper);
     clearInterval(boardSweeper);
+    retentionJob.stop();
     automationEngine.stop();
     try {
       await app.close();

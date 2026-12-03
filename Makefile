@@ -12,7 +12,7 @@ COMPOSE := docker compose
         db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
         assistant-scan assistant-eval explanation-eval sim sim-idle sim-control sim-sensor seed web web-prod \
         stt tts voice-test offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave \
-        verify verify-fast
+        verify verify-fast db-retention influx-retention
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -48,6 +48,12 @@ verify: ## Full engineering gate: typecheck, unit tests, evals + every smoke/voi
 
 verify-fast: ## Fast engineering gate: typecheck, unit tests, assistant-eval, explanation-eval
 	./scripts/verify.sh --fast
+
+db-retention: ## Prune MySQL history older than RETENTION_DAYS (dry-run; APPLY=1 to delete)
+	cd backend && pnpm exec tsx src/tools/retention.ts $(if $(APPLY),--apply,)
+
+influx-retention: ## Set the InfluxDB bucket retention to INFLUX_RETENTION_DAYS (DRY_RUN=1 to preview)
+	DRY_RUN="$(or $(DRY_RUN),0)" ./scripts/influx-retention.sh
 
 mqtt-watch: ## Live-view every MQTT message on the broker
 	@set -a; source .env; set +a; \
