@@ -8,7 +8,7 @@ import { logger } from "../logger";
  * dependencies. The model is loaded from the local Docker container.
  */
 
-export type OllamaFailureKind = "unreachable" | "timeout" | "http" | "bad_json";
+export type OllamaFailureKind = "unreachable" | "timeout" | "http" | "bad_json" | "aborted";
 
 export class OllamaError extends Error {
   public readonly kind: OllamaFailureKind;
@@ -99,6 +99,152 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
     evalCount: data.eval_count,
     evalMs: data.eval_duration ? data.eval_duration / 1e6 : undefined,
   };
+}
+
+export interface ChatStreamOptions {
+  system: string;
+  user: string;
+  temperature?: number;
+  numPredict?: number;
+  timeoutMs?: number;
+  /** Aborted when the SSE client disconnects; stops reading from Ollama. */
+  signal?: AbortSignal;
+}
+
+/** Called for every content delta of a streamed completion. */
+export type OllamaTokenHandler = (text: string) => void;
+
+interface ChatStreamChunk {
+  message?: { content?: string };
+  done?: boolean;
+  eval_count?: number;
+  eval_duration?: number;
+}
+
+/**
+ * Streaming counterpart of {@link ollamaChat}: requests plain prose
+ * (`stream: true`, no JSON `format`) and forwards every content delta to
+ * `onToken`. The promise resolves only once the stream is complete, with the
+ * assembled content, so callers can still validate the full answer (the tokens
+ * are provisional) without a second model call. The non-streaming path above is
+ * deliberately untouched.
+ */
+export async function ollamaChatStream(
+  options: ChatStreamOptions,
+  onToken?: OllamaTokenHandler,
+): Promise<OllamaChatResult> {
+  const body = {
+    model: config.OLLAMA_MODEL,
+    messages: [
+      { role: "system", content: options.system },
+      { role: "user", content: options.user },
+    ],
+    stream: true,
+    keep_alive: "30m",
+    options: {
+      temperature: options.temperature ?? 0,
+      num_predict: options.numPredict ?? 384,
+      num_thread: 4,
+      num_ctx: 2048,
+      num_batch: 512,
+    },
+  };
+
+  const started = Date.now();
+  // Both the request deadline and a client disconnect must stop the fetch;
+  // remember which one fired so the error kind stays accurate.
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, options.timeoutMs ?? 60_000);
+  const forwardAbort = (): void => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener("abort", forwardAbort, { once: true });
+  }
+  const abortedError = (): OllamaError =>
+    timedOut
+      ? new OllamaError("timeout", `Ollama streaming call timed out after ${options.timeoutMs ?? 60_000} ms`)
+      : new OllamaError("aborted", "Ollama streaming call aborted by the caller");
+
+  let content = "";
+  let evalCount: number | undefined;
+  let evalMs: number | undefined;
+  try {
+    let response: Response;
+    try {
+      response = await fetch(`${config.OLLAMA_URL}/api/chat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) throw abortedError();
+      const message = err instanceof Error ? err.message : String(err);
+      throw new OllamaError("unreachable", `Ollama is not reachable at ${config.OLLAMA_URL}: ${message}`);
+    }
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw new OllamaError("http", `Ollama HTTP ${response.status}: ${text.slice(0, 300)}`);
+    }
+    if (!response.body) {
+      throw new OllamaError("bad_json", "Ollama returned an empty streaming response");
+    }
+
+    // Ollama emits one JSON object per line (NDJSON); deltas are in
+    // `message.content` and the final line carries the eval counters.
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIndex = buffer.indexOf("\n");
+        while (newlineIndex >= 0) {
+          const line = buffer.slice(0, newlineIndex).trim();
+          buffer = buffer.slice(newlineIndex + 1);
+          newlineIndex = buffer.indexOf("\n");
+          if (line.length === 0) continue;
+          let chunk: ChatStreamChunk;
+          try {
+            chunk = JSON.parse(line) as ChatStreamChunk;
+          } catch {
+            logger.debug({ line: line.slice(0, 200) }, "Ignoring malformed Ollama stream line");
+            continue;
+          }
+          const delta = chunk.message?.content;
+          if (typeof delta === "string" && delta.length > 0) {
+            content += delta;
+            onToken?.(delta);
+          }
+          if (typeof chunk.eval_count === "number") evalCount = chunk.eval_count;
+          if (typeof chunk.eval_duration === "number") evalMs = chunk.eval_duration / 1e6;
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted) throw abortedError();
+      const message = err instanceof Error ? err.message : String(err);
+      throw new OllamaError("unreachable", `Ollama token stream failed: ${message}`);
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", forwardAbort);
+  }
+
+  const latencyMs = Date.now() - started;
+  logger.debug(
+    { model: config.OLLAMA_MODEL, latencyMs, evalCount, evalMs, chars: content.length },
+    "LLM streaming call finished",
+  );
+  return { content, latencyMs, evalCount, evalMs };
 }
 
 /** Extract the first JSON object from an LLM response (handles code fences). */

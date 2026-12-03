@@ -10,6 +10,8 @@
 import type {
   ActionDto,
   AssistantIntentDto,
+  AssistantPhase,
+  AssistantStreamEvent,
   AutomationRuleDto,
   CommandResponseDto,
   CreateRuleBody,
@@ -17,7 +19,9 @@ import type {
   DeviceDto,
   DeviceUsageDto,
   EventDto,
+  ExplainPhase,
   ExplainResultDto,
+  ExplainStreamEvent,
   HealthDto,
   ListResponse,
   RuleEvaluationDto,
@@ -589,5 +593,407 @@ export const api = {
     return mockParseRuleText(text);
   },
 };
+
+/* ------------------------------------------------------------- streaming */
+
+/**
+ * Progressive AI responses over Server-Sent Events.
+ *
+ * Wire format: `event: <name>` + `data: <json>` frames separated by a blank
+ * line. Each parsed event is handed to `onEvent`; the promise resolves once the
+ * terminal event (`final` for explanations, `reply` for the assistant) has been
+ * dispatched. Failures that happen after the stream opened reject with a
+ * `StreamError` — a server-sent `error` event carries the server's message.
+ *
+ * A stream that cannot be opened at all — the running backend predates these
+ * routes (404), the response is not `text/event-stream`, the network is down, or
+ * demo mode is on — rejects with `kind: "unavailable"`. Callers use that signal
+ * to silently fall back to the blocking REST endpoint instead of showing an
+ * error.
+ */
+
+export type StreamFailureKind = "unavailable" | "aborted" | "server" | "protocol";
+
+export class StreamError extends Error {
+  readonly kind: StreamFailureKind;
+
+  constructor(kind: StreamFailureKind, message: string) {
+    super(message);
+    this.name = "StreamError";
+    this.kind = kind;
+  }
+}
+
+/** True for a UI-triggered cancellation: never fall back and never show an error. */
+export function isStreamAbort(error: unknown): boolean {
+  if (error instanceof StreamError) return error.kind === "aborted";
+  return error instanceof Error && error.name === "AbortError";
+}
+
+/** True when the caller should silently use the non-streaming endpoint instead. */
+export function canFallbackFromStream(error: unknown): boolean {
+  return error instanceof StreamError && (error.kind === "unavailable" || error.kind === "protocol");
+}
+
+/** Human-readable text for a stream failure that must be surfaced to the user. */
+export function streamErrorMessage(error: unknown): string {
+  if (error instanceof StreamError && error.kind === "server") return error.message;
+  return "The live connection stopped before the answer arrived.";
+}
+
+const STREAM_CONNECT_TIMEOUT_MS = 12_000;
+/** Same budget as the blocking call: reset whenever a chunk arrives. */
+const STREAM_IDLE_TIMEOUT_MS = AI_TIMEOUT_MS;
+const EXPLAIN_PHASES: ReadonlySet<string> = new Set(["collecting-evidence", "generating", "refining"]);
+const ASSISTANT_PHASES: ReadonlySet<string> = new Set(["understanding", "executing", "explaining"]);
+/** Event names the UI understands; anything else is ignored for forward compatibility. */
+const EXPLAIN_EVENTS: ReadonlySet<string> = new Set(["phase", "deterministic", "token", "final", "error"]);
+const ASSISTANT_EVENTS: ReadonlySet<string> = new Set(["accepted", "phase", "reply", "error"]);
+
+function streamObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/** The `event:` name is canonical, but a `type` field in the JSON is accepted too. */
+function streamEventType(eventName: string, payload: Record<string, unknown>): string {
+  const declared = payload.type;
+  return typeof declared === "string" && declared.length > 0 ? declared : eventName;
+}
+
+function protocolError(message: string): StreamError {
+  return new StreamError("protocol", message);
+}
+
+function abortedError(): StreamError {
+  return new StreamError("aborted", "The stream was cancelled.");
+}
+
+function parseExplainStreamEvent(eventName: string, payload: unknown, malformed: boolean): ExplainStreamEvent | null {
+  if (malformed) {
+    if (EXPLAIN_EVENTS.has(eventName)) throw protocolError("The stream sent a malformed event.");
+    return null; // Unknown event types (heartbeats and the like) are ignored.
+  }
+  const data = streamObject(payload) ?? {};
+  switch (streamEventType(eventName, data)) {
+    case "phase": {
+      const phase = data.phase;
+      if (typeof phase !== "string" || !EXPLAIN_PHASES.has(phase)) return null;
+      return { type: "phase", phase: phase as ExplainPhase };
+    }
+    case "deterministic": {
+      const evidence = streamObject(data.evidence);
+      if (typeof data.answer !== "string" || !evidence || !Array.isArray(evidence.events)) {
+        throw protocolError("The stream sent an incomplete grounded answer.");
+      }
+      return {
+        type: "deterministic",
+        answer: data.answer,
+        source: "fallback",
+        evidence: {
+          action: (evidence.action ?? null) as ActionDto | null,
+          rule: (evidence.rule ?? null) as AutomationRuleDto | null,
+          events: evidence.events as EventDto[],
+          sensor_snapshot: streamObject(evidence.sensor_snapshot),
+        },
+        latency_ms: typeof data.latency_ms === "number" ? data.latency_ms : 0,
+      };
+    }
+    case "token": {
+      if (typeof data.text !== "string" || data.text.length === 0) return null;
+      return { type: "token", text: data.text };
+    }
+    case "final": {
+      if (typeof data.answer !== "string") throw protocolError("The stream sent an incomplete final answer.");
+      return {
+        type: "final",
+        answer: data.answer,
+        source: data.source === "llm" ? "llm" : "fallback",
+        latency_ms: typeof data.latency_ms === "number" ? data.latency_ms : 0,
+        cached: data.cached === true,
+      };
+    }
+    case "error": {
+      const message = data.message;
+      return {
+        type: "error",
+        message: typeof message === "string" && message.length > 0 ? message : "The local assistant could not finish this request.",
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+function parseAssistantStreamEvent(eventName: string, payload: unknown, malformed: boolean): AssistantStreamEvent | null {
+  if (malformed) {
+    if (ASSISTANT_EVENTS.has(eventName)) throw protocolError("The stream sent a malformed event.");
+    return null; // Unknown event types (heartbeats and the like) are ignored.
+  }
+  const data = streamObject(payload) ?? {};
+  switch (streamEventType(eventName, data)) {
+    case "accepted":
+      return { type: "accepted", text: typeof data.text === "string" ? data.text : "" };
+    case "phase": {
+      const phase = data.phase;
+      if (typeof phase !== "string" || !ASSISTANT_PHASES.has(phase)) return null;
+      return { type: "phase", phase: phase as AssistantPhase };
+    }
+    case "reply": {
+      // Accept both `{ reply: AssistantIntentDto, latency_ms }` and a bare DTO.
+      const wrapped = streamObject(data.reply);
+      const dto = wrapped ?? (typeof data.intent === "string" ? data : null);
+      if (!dto || typeof dto.intent !== "string" || typeof dto.reply !== "string") {
+        throw protocolError("The stream sent an incomplete assistant reply.");
+      }
+      return {
+        type: "reply",
+        reply: dto as unknown as AssistantIntentDto,
+        latency_ms:
+          typeof data.latency_ms === "number"
+            ? data.latency_ms
+            : typeof dto.latency_ms === "number"
+              ? dto.latency_ms
+              : 0,
+      };
+    }
+    case "error": {
+      const message = data.message;
+      return {
+        type: "error",
+        message: typeof message === "string" && message.length > 0 ? message : "The local assistant could not finish this request.",
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+interface EventStreamOptions<E> {
+  path: string;
+  body: unknown;
+  signal?: AbortSignal;
+  onEvent: (event: E) => void;
+  parse: (eventName: string, payload: unknown, malformed: boolean) => E | null;
+  isTerminal: (event: E) => boolean;
+  errorMessage: (event: E) => string | null;
+  terminalHint: string;
+}
+
+async function consumeEventStream<E>(options: EventStreamOptions<E>): Promise<void> {
+  const { path, body, signal, onEvent, parse, isTerminal, errorMessage, terminalHint } = options;
+  if (FORCE_MOCK) throw new StreamError("unavailable", "Streaming is disabled in demo mode.");
+  if (signal?.aborted) throw abortedError();
+
+  const controller = new AbortController();
+  let callerAborted = false;
+  let timedOut = false;
+  const forwardAbort = (): void => {
+    callerAborted = true;
+    controller.abort();
+  };
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+
+  let timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, STREAM_CONNECT_TIMEOUT_MS);
+  /** A stream may think for tens of seconds locally, but never silently stall. */
+  const armWatchdog = (): void => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, STREAM_IDLE_TIMEOUT_MS);
+  };
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  try {
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "text/event-stream" },
+        body: JSON.stringify(body),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    } catch {
+      if (callerAborted) throw abortedError();
+      throw new StreamError(
+        "unavailable",
+        timedOut
+          ? "The streaming endpoint did not answer in time."
+          : `Could not open the local stream${API_BASE ? ` at ${API_BASE}` : ""}.`,
+      );
+    }
+    if (callerAborted) throw abortedError();
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!response.ok || !contentType.includes("text/event-stream") || !response.body) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Body already unreadable — nothing to release.
+      }
+      throw new StreamError("unavailable", `The streaming endpoint is not available (HTTP ${response.status}).`);
+    }
+
+    window.clearTimeout(timer);
+    armWatchdog();
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventName = "";
+    let dataLines: string[] = [];
+    let finished = false;
+
+    const dispatch = (): void => {
+      if (dataLines.length === 0) {
+        eventName = "";
+        return;
+      }
+      const raw = dataLines.join("\n");
+      const name = eventName || "message";
+      eventName = "";
+      dataLines = [];
+      let payload: unknown = null;
+      let malformed = false;
+      if (raw.trim().length > 0) {
+        try {
+          payload = JSON.parse(raw) as unknown;
+        } catch {
+          malformed = true;
+        }
+      }
+      const event = parse(name, payload, malformed);
+      if (event === null) return; // Unknown event kinds are ignored for forward compatibility.
+      onEvent(event);
+      const failure = errorMessage(event);
+      if (failure !== null) throw new StreamError("server", failure);
+      if (isTerminal(event)) finished = true;
+    };
+
+    const handleLine = (line: string): void => {
+      if (line === "") {
+        dispatch(); // A blank line commits the current event.
+        return;
+      }
+      if (line.startsWith(":")) return; // SSE comment / keep-alive
+      const separator = line.indexOf(":");
+      const field = separator === -1 ? line : line.slice(0, separator);
+      let value = separator === -1 ? "" : line.slice(separator + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") eventName = value;
+      else if (field === "data") dataLines.push(value);
+      // `id` / `retry` carry no meaning for a request-scoped stream.
+    };
+
+    while (!finished) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        if (callerAborted) throw abortedError();
+        throw timedOut
+          ? protocolError("The stream stalled before the answer was complete.")
+          : protocolError("The stream connection was interrupted.");
+      }
+      if (chunk.done) break;
+      armWatchdog();
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let newline = buffer.indexOf("\n");
+      while (newline !== -1 && !finished) {
+        let line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        handleLine(line);
+        newline = buffer.indexOf("\n");
+      }
+    }
+
+    if (!finished) {
+      // Be forgiving about a server that omits the final blank line at EOF.
+      buffer += decoder.decode();
+      if (buffer.length > 0) {
+        const last = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+        buffer = "";
+        handleLine(last);
+      }
+      dispatch();
+    }
+    if (!finished) throw protocolError(`The stream ended before ${terminalHint}.`);
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", forwardAbort);
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream is already closed.
+      }
+    }
+  }
+}
+
+export interface StreamHandlers<E> {
+  onEvent: (event: E) => void;
+  /** Abort to cancel; the promise then rejects with `isStreamAbort(error) === true`. */
+  signal?: AbortSignal;
+}
+
+/** Streams a grounded explanation: deterministic answer first, then LLM tokens, then `final`. */
+export async function streamExplain(
+  body: { question?: string; action_id?: number },
+  handlers: StreamHandlers<ExplainStreamEvent>,
+): Promise<void> {
+  await consumeEventStream<ExplainStreamEvent>({
+    path: "/api/explain/stream",
+    body,
+    signal: handlers.signal,
+    onEvent: handlers.onEvent,
+    parse: parseExplainStreamEvent,
+    isTerminal: (event) => event.type === "final",
+    errorMessage: (event) => (event.type === "error" ? event.message : null),
+    terminalHint: "the final answer",
+  });
+}
+
+/**
+ * Streams assistant phases and the authoritative `AssistantIntentDto` reply.
+ *
+ * Accepts either `streamAssistant({ text, session_id }, { onEvent, signal })`
+ * or the `streamAssistant(text, sessionId, { onEvent, signal })` shape named in
+ * the shared streaming contract.
+ */
+export function streamAssistant(
+  body: { text: string; session_id?: string },
+  handlers: StreamHandlers<AssistantStreamEvent>,
+): Promise<void>;
+export function streamAssistant(
+  text: string,
+  sessionId: string | undefined,
+  handlers: StreamHandlers<AssistantStreamEvent>,
+): Promise<void>;
+export async function streamAssistant(
+  input: { text: string; session_id?: string } | string,
+  options: StreamHandlers<AssistantStreamEvent> | string | undefined,
+  extra?: StreamHandlers<AssistantStreamEvent>,
+): Promise<void> {
+  const body =
+    typeof input === "string"
+      ? { text: input, ...(typeof options === "string" ? { session_id: options } : {}) }
+      : input;
+  const handlers = (typeof input === "string" ? extra : options) as StreamHandlers<AssistantStreamEvent>;
+  await consumeEventStream<AssistantStreamEvent>({
+    path: "/api/assistant/stream",
+    body,
+    signal: handlers.signal,
+    onEvent: handlers.onEvent,
+    parse: parseAssistantStreamEvent,
+    isTerminal: (event) => event.type === "reply",
+    errorMessage: (event) => (event.type === "error" ? event.message : null),
+    terminalHint: "the assistant reply",
+  });
+}
 
 export type Api = typeof api;

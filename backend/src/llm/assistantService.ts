@@ -1,6 +1,7 @@
 import {
   isDeviceName,
   type AssistantIntentDto,
+  type AssistantPhase,
   type DeviceName,
   type DeviceState,
   type IntentKind,
@@ -369,17 +370,30 @@ const HELP_REPLY =
   "run scenes like \"good night\", and cancel timers. Just ask in plain language — for example " +
   "\"turn on the desk lamp and turn it off after 10 seconds\".";
 
+/** Progress callback for the SSE assistant route; omitted by existing callers. */
+export type AssistantPhaseHandler = (phase: AssistantPhase) => void;
+
+/**
+ * Parse and execute one utterance. `onPhase` is an optional progress hook used
+ * by POST /api/assistant/stream: it reports "understanding" before the intent
+ * is parsed, "executing" once the intent is known and about to run, and
+ * "explaining" before the slow LLM explainability path.
+ */
 export async function handleAssistantUtterance(
   rawText: string,
   sessionId?: string,
   depth = 0,
+  onPhase?: AssistantPhaseHandler,
 ): Promise<AssistantIntentDto> {
   const started = Date.now();
   const text = rawText.trim().slice(0, 500);
   if (text.length === 0) throw AppError.badRequest("text must not be empty");
 
+  onPhase?.("understanding");
   const followUp = resolveFollowUp(text, sessionId, depth);
   if (followUp && "repeat" in followUp) {
+    // The nested call re-runs the whole pipeline; keep its phases quiet so the
+    // client sees one continuous understanding -> reply sequence.
     const repeated = await handleAssistantUtterance(followUp.repeat, sessionId, depth + 1);
     return { ...repeated, latency_ms: Date.now() - started };
   }
@@ -425,6 +439,9 @@ export async function handleAssistantUtterance(
     return conversation?.lastDevices ?? [];
   };
 
+  // The intent is parsed and not blocked by a clarification, so execution (a
+  // command, effect, query or explanation) is about to start.
+  onPhase?.("executing");
   try {
     switch (parsed.intent) {
       case "DEVICE_CONTROL": {
@@ -618,6 +635,7 @@ export async function handleAssistantUtterance(
       }
 
       case "EXPLAIN_ACTION": {
+        onPhase?.("explaining");
         const result = await explainQuestion({
           question: text,
           deviceHint: parsed.device && parsed.device !== "all_lights" ? parsed.device : undefined,

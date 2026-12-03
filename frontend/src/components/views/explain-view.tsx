@@ -1,11 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ActionDto, EventDto, ExplainResultDto, RuleConditionDto } from "@smarthome/shared";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ActionDto,
+  EventDto,
+  ExplainEvidenceDto,
+  ExplainPhase,
+  ExplainResultDto,
+  RuleConditionDto,
+} from "@smarthome/shared";
 import {
   Activity,
   ArrowRight,
   Check,
+  CircleAlert,
   Footprints,
   Gauge,
   ListChecks,
@@ -16,7 +24,8 @@ import {
   Zap,
 } from "lucide-react";
 import type { Thermometer as ThermometerIcon } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, canFallbackFromStream, isStreamAbort, streamErrorMessage, streamExplain } from "@/lib/api";
+import type { Source } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
 import {
   Badge,
@@ -229,11 +238,54 @@ function buildSteps(result: ExplainResultDto): EvidenceStep[] {
 
 /* --------------------------------------------------------------- view */
 
+const EXPLAIN_PHASE_LABELS: Record<ExplainPhase, string> = {
+  "collecting-evidence": "collecting evidence…",
+  generating: "generating…",
+  refining: "refining…",
+};
+
+const EMPTY_EVIDENCE: ExplainEvidenceDto = {
+  action: null,
+  rule: null,
+  events: [],
+  sensor_snapshot: null,
+};
+
+interface ExplainRequestState {
+  /** Grounded evidence bundle — set as soon as the deterministic event arrives. */
+  result: ExplainResultDto | null;
+  /** Text currently in the answer card (deterministic, streamed tokens, or final). */
+  answer: string;
+  phase: ExplainPhase | null;
+  busy: boolean;
+  streaming: boolean;
+  source: Source | undefined;
+  error: string | null;
+  note: string | null;
+}
+
+const IDLE_EXPLAIN: ExplainRequestState = {
+  result: null,
+  answer: "",
+  phase: null,
+  busy: false,
+  streaming: false,
+  source: undefined,
+  error: null,
+  note: null,
+};
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 export function ExplainView() {
   const actionsQuery = useApiData("explain-actions", () => api.actions(12));
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [question, setQuestion] = useState("");
   const [askedQuestion, setAskedQuestion] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [request, setRequest] = useState<ExplainRequestState>(IDLE_EXPLAIN);
 
   const actions = actionsQuery.data ?? [];
 
@@ -247,16 +299,236 @@ export function ExplainView() {
 
   const explaining = selectedId !== null || askedQuestion !== null;
   const queryKey = selectedId !== null ? `action-${selectedId}` : askedQuestion !== null ? `question-${askedQuestion}` : "idle";
-  const explanation = useApiData(
-    `explain-${queryKey}`,
-    () =>
-      api.explain(
-        selectedId !== null ? { action_id: selectedId } : askedQuestion !== null ? { question: askedQuestion } : {},
-      ),
-    { enabled: explaining },
-  );
 
-  const result = explanation.data;
+  const runIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const tokenBufferRef = useRef("");
+  const revealedRef = useRef("");
+  const revealTimerRef = useRef<number | null>(null);
+  const hasDeterministicRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const stopReveal = useCallback(() => {
+    if (revealTimerRef.current !== null) {
+      window.clearInterval(revealTimerRef.current);
+      revealTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      stopReveal();
+    };
+  }, [stopReveal]);
+
+  const refresh = useCallback(() => setReloadNonce((value) => value + 1), []);
+
+  // One streaming request per selected action/question. The deterministic answer
+  // and its evidence arrive within milliseconds; model tokens refine the prose
+  // afterwards. If the stream cannot be opened (e.g. a backend that predates
+  // `/explain/stream`), silently re-run the previous blocking endpoint instead.
+  useEffect(() => {
+    if (!explaining) {
+      abortRef.current?.abort();
+      setRequest(IDLE_EXPLAIN);
+      return;
+    }
+    const body = selectedId !== null ? { action_id: selectedId } : { question: askedQuestion ?? "" };
+    const runId = runIdRef.current + 1;
+    runIdRef.current = runId;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    stopReveal();
+    tokenBufferRef.current = "";
+    revealedRef.current = "";
+    hasDeterministicRef.current = false;
+    setRequest({ ...IDLE_EXPLAIN, busy: true });
+
+    // Typewriter reveal for the provisional token stream; reduced-motion users
+    // get the plain chunk-by-chunk updates instead (no typing effect).
+    const revealTick = (): void => {
+      if (runIdRef.current !== runId || !mountedRef.current) {
+        stopReveal();
+        return;
+      }
+      const target = tokenBufferRef.current;
+      if (revealedRef.current.length >= target.length) return;
+      const step = Math.max(2, Math.ceil((target.length - revealedRef.current.length) / 4));
+      revealedRef.current = target.slice(0, revealedRef.current.length + step);
+      const next = revealedRef.current;
+      setRequest((previous) => ({ ...previous, answer: next }));
+    };
+
+    const startReveal = (): void => {
+      if (revealTimerRef.current !== null || prefersReducedMotion()) return;
+      revealTimerRef.current = window.setInterval(revealTick, 32);
+    };
+
+    const useBlockingFallback = async (): Promise<void> => {
+      try {
+        const fallback = await api.explain(body);
+        if (runIdRef.current !== runId || !mountedRef.current) return;
+        setRequest({
+          result: fallback.data,
+          answer: fallback.data.answer,
+          phase: null,
+          busy: false,
+          streaming: false,
+          source: fallback.source,
+          error: null,
+          note: null,
+        });
+      } catch {
+        if (runIdRef.current !== runId || !mountedRef.current) return;
+        setRequest((previous) => ({
+          ...previous,
+          busy: false,
+          streaming: false,
+          phase: null,
+          error: "The explanation could not be loaded. Check that the local backend is running, then try again.",
+        }));
+      }
+    };
+
+    void (async () => {
+      try {
+        await streamExplain(body, {
+          signal: controller.signal,
+          onEvent: (event) => {
+            if (runIdRef.current !== runId || !mountedRef.current) return;
+            switch (event.type) {
+              case "phase":
+                setRequest((previous) => ({ ...previous, phase: event.phase }));
+                break;
+              case "deterministic":
+                // Grounded answer + full evidence render immediately; the tokens
+                // that follow refine the phrasing, they are not authoritative.
+                hasDeterministicRef.current = true;
+                stopReveal();
+                tokenBufferRef.current = "";
+                revealedRef.current = "";
+                setRequest((previous) => ({
+                  ...previous,
+                  result: {
+                    question: askedQuestion ?? "",
+                    answer: event.answer,
+                    evidence: event.evidence,
+                    source: event.source,
+                    latency_ms: event.latency_ms,
+                  },
+                  answer: event.answer,
+                  busy: true,
+                  streaming: false,
+                  source: "live",
+                }));
+                break;
+              case "token": {
+                const first = tokenBufferRef.current.length === 0;
+                tokenBufferRef.current += event.text;
+                if (prefersReducedMotion()) {
+                  // No typing effect: show each chunk the moment it lands.
+                  revealedRef.current = tokenBufferRef.current;
+                  setRequest((previous) => ({ ...previous, answer: tokenBufferRef.current, streaming: true }));
+                } else {
+                  setRequest((previous) => ({
+                    ...previous,
+                    answer: first ? "" : previous.answer,
+                    streaming: true,
+                  }));
+                  startReveal();
+                }
+                break;
+              }
+              case "final":
+                // The final answer is authoritative: replace the provisional text.
+                stopReveal();
+                tokenBufferRef.current = "";
+                revealedRef.current = "";
+                setRequest((previous) => ({
+                  ...previous,
+                  result: previous.result
+                    ? { ...previous.result, answer: event.answer, source: event.source, latency_ms: event.latency_ms }
+                    : {
+                        question: askedQuestion ?? "",
+                        answer: event.answer,
+                        evidence: EMPTY_EVIDENCE,
+                        source: event.source,
+                        latency_ms: event.latency_ms,
+                      },
+                  answer: event.answer,
+                  phase: null,
+                  busy: false,
+                  streaming: false,
+                  source: "live",
+                }));
+                break;
+              case "error":
+                // The SSE client rejects after dispatching; the catch below renders it.
+                break;
+            }
+          },
+        });
+        if (runIdRef.current !== runId || !mountedRef.current) return;
+        setRequest((previous) => ({ ...previous, busy: false, streaming: false, phase: null }));
+      } catch (error) {
+        if (runIdRef.current !== runId || !mountedRef.current) return;
+        if (isStreamAbort(error) || controller.signal.aborted) {
+          // Superseded by a newer selection or unmounted — whoever cancelled owns the state.
+          return;
+        }
+        if (canFallbackFromStream(error)) {
+          if (hasDeterministicRef.current) {
+            // The grounded answer is already on screen; do not re-run the slow
+            // blocking LLM path just to refine it, and drop any half-typed tokens.
+            stopReveal();
+            setRequest((previous) => ({
+              ...previous,
+              answer: previous.result?.answer ?? previous.answer,
+              busy: false,
+              streaming: false,
+              phase: null,
+              note: "The live stream stopped early — showing the grounded deterministic answer.",
+            }));
+            return;
+          }
+          await useBlockingFallback();
+          return;
+        }
+        stopReveal();
+        if (hasDeterministicRef.current) {
+          // Keep the grounded answer and evidence visible: an aborted refinement
+          // is a note, not a failed page.
+          setRequest((previous) => ({
+            ...previous,
+            answer: previous.result?.answer ?? previous.answer,
+            busy: false,
+            streaming: false,
+            phase: null,
+            note: streamErrorMessage(error),
+          }));
+          return;
+        }
+        setRequest((previous) => ({
+          ...previous,
+          busy: false,
+          streaming: false,
+          phase: null,
+          error: streamErrorMessage(error),
+        }));
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      stopReveal();
+    };
+  }, [askedQuestion, explaining, queryKey, reloadNonce, selectedId, stopReveal]);
+
+  const result = request.result;
 
   const steps = useMemo(() => (result ? buildSteps(result) : []), [result]);
   const rule = result?.evidence.rule ?? null;
@@ -268,7 +540,7 @@ export function ExplainView() {
   const evidenceCount = result?.evidence.events.length ?? 0;
   const serverLatency = formatLatency(result?.latency_ms);
   const sourceLabel =
-    explanation.source === "mock"
+    request.source === "mock"
       ? "demo evidence"
       : result?.source === "llm"
         ? "local LLM"
@@ -281,31 +553,38 @@ export function ExplainView() {
     askedQuestion ??
     (action && actionLabel
       ? `Why did the ${actionLabel.toLowerCase()} turn ${action.new_state.toLowerCase()}?`
-      : (result?.question ?? "Why did this happen?"));
+      : result?.question || "Why did this happen?");
+  const phaseLabel = request.phase
+    ? EXPLAIN_PHASE_LABELS[request.phase]
+    : request.streaming
+      ? "generating…"
+      : result
+        ? "preparing the answer…"
+        : "opening the stream…";
 
   const ask = useCallback(
     (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || explanation.loading) return;
+      if (!trimmed || request.busy) return;
       setSelectedId(null);
       setAskedQuestion(trimmed);
       setQuestion(trimmed);
     },
-    [explanation.loading],
+    [request.busy],
   );
 
   const selectAction = useCallback(
     (id: number) => {
-      if (explanation.loading) return;
+      if (request.busy) return;
       if (selectedId === id) {
-        explanation.refresh();
+        refresh();
         return;
       }
       setSelectedId(id);
       setAskedQuestion(null);
       setQuestion("");
     },
-    [explanation.loading, explanation.refresh, selectedId],
+    [refresh, request.busy, selectedId],
   );
 
   return (
@@ -337,7 +616,7 @@ export function ExplainView() {
                   onChange={(event) => setQuestion(event.target.value)}
                   placeholder="Why did the desk lamp turn on?"
                 />
-                <button type="submit" className="btn-primary shrink-0 px-3" disabled={!question.trim() || explanation.loading}>
+                <button type="submit" className="btn-primary shrink-0 px-3" disabled={!question.trim() || request.busy}>
                   <Search className="h-4 w-4" strokeWidth={2} aria-hidden />
                   <span className="sr-only sm:not-sr-only">Ask</span>
                 </button>
@@ -349,7 +628,7 @@ export function ExplainView() {
                   key={preset}
                   type="button"
                   onClick={() => ask(preset)}
-                  disabled={explanation.loading}
+                  disabled={request.busy}
                   className={cn(
                     "max-w-full truncate rounded-full border px-3 py-1.5 text-2xs transition-colors disabled:opacity-45",
                     askedQuestion === preset
@@ -388,8 +667,8 @@ export function ExplainView() {
                         type="button"
                         onClick={() => selectAction(item.action_id)}
                         aria-pressed={active}
-                        disabled={explanation.loading}
-                        title={explanation.loading ? "The local model is still answering the previous question" : "Reconstruct this decision from stored evidence"}
+                        disabled={request.busy}
+                        title={request.busy ? "The local model is still answering the previous question" : "Reconstruct this decision from stored evidence"}
                         className={cn(
                           "w-full rounded-lg border px-3 py-2.5 text-left transition-colors disabled:cursor-wait",
                           active
@@ -433,7 +712,20 @@ export function ExplainView() {
                 description="Choose an action on the left, or ask a question about something the room did, to reconstruct its evidence."
               />
             </Panel>
-          ) : explanation.loading && !result ? (
+          ) : request.error ? (
+            <Panel className="px-5 py-5">
+              <div role="alert">
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-fg">
+                  <CircleAlert className="h-4 w-4 text-[color:var(--clay)]" strokeWidth={2} aria-hidden />
+                  The explanation could not be streamed
+                </h2>
+                <p className="mt-1.5 max-w-[62ch] text-xs leading-5 text-muted">{request.error}</p>
+                <button type="button" className="btn-quiet mt-3" onClick={refresh}>
+                  Try again
+                </button>
+              </div>
+            </Panel>
+          ) : request.busy && !result ? (
             <Panel className="p-5">
               <Skeleton className="h-4 w-36" />
               <Skeleton className="mt-4 h-7 w-3/4" />
@@ -447,7 +739,7 @@ export function ExplainView() {
             </Panel>
           ) : result ? (
             <>
-              <Panel className="overflow-hidden" aria-busy={explanation.loading || undefined}>
+              <Panel className="overflow-hidden" aria-busy={request.busy || undefined}>
                 <div className="border-b border-line px-5 pb-4 pt-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -456,19 +748,28 @@ export function ExplainView() {
                         {provenance}
                         {serverLatency ? <span className="num font-normal opacity-80">· {serverLatency}</span> : null}
                       </Badge>
-                      {explanation.loading ? (
-                        <span className="flex items-center gap-1.5 text-2xs text-subtle">
+                      {request.busy ? (
+                        <span className="flex items-center gap-1.5 text-2xs text-subtle" aria-live="polite">
                           <Spinner className="h-3 w-3" />
-                          updating
+                          {phaseLabel}
                         </span>
                       ) : null}
                     </div>
-                    <SourceBadge source={explanation.source} />
+                    <SourceBadge source={request.source} />
                   </div>
                   <h2 className="mt-3 text-balance text-lg font-semibold leading-7 tracking-[-0.015em] text-fg">
                     {heading}
                   </h2>
-                  <p className="mt-2 text-sm leading-7 text-muted">{result.answer}</p>
+                  <p className="mt-2 text-sm leading-7 text-muted" aria-live="polite">
+                    {request.answer}
+                    {request.streaming ? (
+                      <span
+                        aria-hidden
+                        className="ml-0.5 inline-block h-4 w-[0.45ch] translate-y-0.5 rounded-[1px] bg-[color:var(--lamp)] align-baseline animate-pulse"
+                      />
+                    ) : null}
+                  </p>
+                  {request.note ? <p className="mt-2 text-2xs leading-5 text-subtle">{request.note}</p> : null}
                 </div>
 
                 {action ? (

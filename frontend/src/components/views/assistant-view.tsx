@@ -5,6 +5,7 @@ import Link from "next/link";
 import type {
   ActionDto,
   AssistantIntentDto,
+  AssistantPhase,
   AutomationRuleDto,
   ExplainEvidenceDto,
   ExplainResultDto,
@@ -27,7 +28,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, StreamError, canFallbackFromStream, isStreamAbort, streamAssistant } from "@/lib/api";
 import type { Source } from "@/lib/api";
 import { useApiData } from "@/lib/use-api";
 import { MAX_RECORDING_SECONDS, useVoiceRecorder } from "@/lib/use-voice-recorder";
@@ -63,6 +64,12 @@ const INTENT_LABEL: Record<IntentKind, string> = {
   CANCEL_EFFECT: "Cancel timer",
   HELP: "Help",
   UNKNOWN: "General",
+};
+
+const ASSISTANT_PHASE_LABEL: Record<AssistantPhase, string> = {
+  understanding: "understanding locally…",
+  executing: "executing…",
+  explaining: "explaining…",
 };
 
 const INITIAL_MESSAGES: ChatMessage[] = [
@@ -182,6 +189,8 @@ export function AssistantView() {
   const [input, setInput] = useState("");
   const [thinking, setThinking] = useState(false);
   const [thinkingSeconds, setThinkingSeconds] = useState(0);
+  const [phase, setPhase] = useState<AssistantPhase | null>(null);
+  const [requestMode, setRequestMode] = useState<"stream" | "fallback">("stream");
   const [speakReplies, setSpeakReplies] = useState(false);
   const [audioState, setAudioState] = useState<"idle" | "requesting" | "playing">("idle");
   const [audioFailed, setAudioFailed] = useState(false);
@@ -190,6 +199,8 @@ export function AssistantView() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const speakAbortRef = useRef<AbortController | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const pendingSendRef = useRef<{ text: string; messageId: string } | null>(null);
   const latestQuery = useApiData("assistant-latest", () => api.latestSensors());
   const devicesQuery = useApiData("assistant-devices", () => api.devices());
   const context = latestQuery.data;
@@ -292,6 +303,15 @@ export function AssistantView() {
     };
   }, [disposeAudio]);
 
+  useEffect(() => {
+    return () => {
+      const inFlight = streamAbortRef.current;
+      streamAbortRef.current = null;
+      pendingSendRef.current = null;
+      inFlight?.abort();
+    };
+  }, []);
+
   /* ----------------------------------------------------------------- chat */
 
   const scrollToBottom = useCallback(() => {
@@ -370,6 +390,21 @@ export function AssistantView() {
     return () => window.clearInterval(timer);
   }, [thinking]);
 
+  /** Undo the optimistic send: drop the user bubble and put the text back. */
+  const restoreCancelledInput = useCallback((text: string, messageId: string) => {
+    setMessages((previous) => previous.filter((message) => message.id !== messageId));
+    setInput((previous) => (previous.trim().length > 0 ? previous : text));
+  }, []);
+
+  const cancelThinking = useCallback(() => {
+    const pending = pendingSendRef.current;
+    pendingSendRef.current = null;
+    streamAbortRef.current?.abort();
+    if (pending) restoreCancelledInput(pending.text, pending.messageId);
+    setThinking(false);
+    setPhase(null);
+  }, [restoreCancelledInput]);
+
   const send = useCallback(
     async (raw: string) => {
       const text = raw.trim();
@@ -380,9 +415,20 @@ export function AssistantView() {
       stopAudio();
       setAudioFailed(false);
       setThinking(true);
-      try {
-        const result = await api.assistant(text, assistantSessionId());
-        const intent = result.data;
+      setPhase(null);
+      setRequestMode("stream");
+      const sessionId = assistantSessionId();
+      streamAbortRef.current?.abort();
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+      const pendingSend = { text, messageId: userMessage.id };
+      pendingSendRef.current = pendingSend;
+      /** Only a Stop press (ref still ours) should restore the composer text. */
+      const restoreIfCancelledByUser = (): void => {
+        if (streamAbortRef.current === controller) restoreCancelledInput(text, userMessage.id);
+      };
+
+      const appendReply = (intent: AssistantIntentDto, source: Source): void => {
         setMessages((previous) => [
           ...previous,
           {
@@ -391,25 +437,78 @@ export function AssistantView() {
             text: intent.reply,
             intent: intent.intent,
             confidence: intent.confidence,
-            source: result.source,
+            source,
             ...intentFromResult(intent, text),
           },
         ]);
         void speakReply(intent.reply);
-      } catch {
+      };
+
+      try {
+        let streamedReply: AssistantIntentDto | null = null;
+        let replySource: Source = "live";
+        try {
+          await streamAssistant(
+            { text, session_id: sessionId },
+            {
+              signal: controller.signal,
+              onEvent: (event) => {
+                if (controller.signal.aborted) return;
+                if (event.type === "phase") setPhase(event.phase);
+                else if (event.type === "reply") streamedReply = event.reply;
+              },
+            },
+          );
+        } catch (error) {
+          if (isStreamAbort(error) || controller.signal.aborted) {
+            restoreIfCancelledByUser();
+            return;
+          }
+          if (!canFallbackFromStream(error)) throw error;
+          // Backend predates `/assistant/stream`, or the stream broke before the
+          // reply: use the blocking endpoint this page has always used.
+          setRequestMode("fallback");
+          const fallback = await api.assistant(text, sessionId);
+          if (controller.signal.aborted) {
+            restoreIfCancelledByUser();
+            return;
+          }
+          streamedReply = fallback.data;
+          replySource = fallback.source;
+        }
+        if (controller.signal.aborted) {
+          restoreIfCancelledByUser();
+          return;
+        }
+        if (!streamedReply) throw new Error("The assistant stream ended before a reply arrived.");
+        appendReply(streamedReply, replySource);
+      } catch (error) {
+        if (controller.signal.aborted || isStreamAbort(error)) {
+          // Cancelled by the user: no error toast, the composer text is restored.
+          restoreIfCancelledByUser();
+          return;
+        }
         setMessages((previous) => [
           ...previous,
           {
             id: `assistant-${Date.now()}`,
             role: "assistant",
-            text: "I couldn't reach the local assistant. Check that the backend is running, then try again — the rest of the console keeps working with demo data.",
+            text:
+              error instanceof StreamError
+                ? error.message
+                : "I couldn't reach the local assistant. Check that the backend is running, then try again — the rest of the console keeps working with demo data.",
           },
         ]);
       } finally {
-        setThinking(false);
+        if (pendingSendRef.current === pendingSend) pendingSendRef.current = null;
+        if (streamAbortRef.current === controller) {
+          streamAbortRef.current = null;
+          setThinking(false);
+          setPhase(null);
+        }
       }
     },
-    [speakReply, stopAudio, thinking],
+    [restoreCancelledInput, speakReply, stopAudio, thinking],
   );
 
   /* ---------------------------------------------------------------- voice */
@@ -424,10 +523,16 @@ export function AssistantView() {
   const voice = useVoiceRecorder(onTranscript);
 
   const reset = useCallback(() => {
+    const inFlight = streamAbortRef.current;
+    streamAbortRef.current = null;
+    pendingSendRef.current = null;
+    inFlight?.abort();
     voice.cancel();
     voice.dismissError();
     setMessages(INITIAL_MESSAGES);
     setThinking(false);
+    setPhase(null);
+    setRequestMode("stream");
     setInput("");
     stopAudio();
     inputRef.current?.focus();
@@ -612,22 +717,42 @@ export function AssistantView() {
             ) : null}
 
             {thinking ? (
-              <div className="flex items-center gap-2.5" aria-label="The assistant is thinking">
-                <span className="flex h-7 w-7 items-center justify-center rounded-lg" style={{ backgroundColor: "var(--lamp)", color: "var(--lamp-ink)" }}>
+              <div className="flex items-start gap-2.5" aria-label="The assistant is thinking">
+                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg" style={{ backgroundColor: "var(--lamp)", color: "var(--lamp-ink)" }}>
                   <Sparkles className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
                 </span>
-                <span className="flex items-center gap-1.5 rounded-2xl rounded-tl-md border border-line bg-bg-soft px-3.5 py-3">
-                  {[0, 1, 2].map((dot) => (
-                    <span
-                      key={dot}
-                      className="h-1.5 w-1.5 animate-bounce rounded-full"
-                      style={{ backgroundColor: "var(--subtle)", animationDelay: `${dot * 120}ms` }}
-                    />
-                  ))}
-                  <span className="ml-1.5 text-2xs text-subtle">
-                    thinking locally…{thinkingSeconds >= 2 ? ` ${thinkingSeconds}s` : ""}
-                  </span>
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="rounded-2xl rounded-tl-md border border-line bg-bg-soft px-3.5 py-2.5">
+                    <span className="flex items-center gap-1.5">
+                      {[0, 1, 2].map((dot) => (
+                        <span
+                          key={dot}
+                          className="h-1.5 w-1.5 animate-bounce rounded-full"
+                          style={{ backgroundColor: "var(--subtle)", animationDelay: `${dot * 120}ms` }}
+                        />
+                      ))}
+                      <span className="ml-1.5 text-2xs text-subtle">
+                        thinking locally…{thinkingSeconds >= 2 ? ` ${thinkingSeconds}s` : ""}
+                      </span>
+                    </span>
+                    <span className="mt-1 block text-2xs text-muted" aria-live="polite">
+                      {phase
+                        ? ASSISTANT_PHASE_LABEL[phase]
+                        : requestMode === "fallback"
+                          ? "asking the backend directly…"
+                          : "connecting to the local assistant…"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={cancelThinking}
+                    className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-2xs font-semibold text-muted transition-colors hover:border-[color:var(--line-strong)] hover:bg-raised hover:text-fg"
+                    aria-label="Stop waiting for the assistant"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" strokeWidth={2} aria-hidden />
+                    Stop
+                  </button>
+                </div>
               </div>
             ) : null}
           </div>
