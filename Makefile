@@ -11,7 +11,8 @@ COMPOSE := docker compose
 .PHONY: help bootstrap up down restart reset ps logs smoke mqtt-watch db \
         db-init db-demo api api-smoke ai-smoke resilience-smoke touch-smoke blink \
         assistant-scan assistant-eval explanation-eval sim sim-idle sim-control sim-sensor seed web web-prod \
-        stt tts voice-test offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave
+        stt tts voice-test offline-check llm-speed llm-warm llm-reset cpu-performance cpu-powersave \
+        verify verify-fast
 
 help: ## Show available commands
 	@echo "Smart Home — local server stack"
@@ -41,6 +42,12 @@ logs: ## Follow logs of all services
 
 smoke: ## Run the end-to-end smoke test
 	./scripts/smoke-test.sh
+
+verify: ## Full engineering gate: typecheck, unit tests, evals + every smoke/voice/offline suite
+	./scripts/verify.sh
+
+verify-fast: ## Fast engineering gate: typecheck, unit tests, assistant-eval, explanation-eval
+	./scripts/verify.sh --fast
 
 mqtt-watch: ## Live-view every MQTT message on the broker
 	@set -a; source .env; set +a; \

@@ -1,0 +1,49 @@
+# Continuous integration — the part of the engineering gate that needs no
+# services. The full `make verify` additionally runs the smoke/eval/voice
+# suites against the local Docker stack + API and is executed on the
+# development machine (the project is intentionally fully local).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-gate:
+    name: Typecheck + unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Pinned to the version in package.json ("packageManager": "pnpm@12.21.0").
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck backend, frontend and shared
+        run: pnpm -r typecheck
+
+      - name: Backend unit tests (fallback parsers)
+        working-directory: backend
+        run: pnpm test:unit
