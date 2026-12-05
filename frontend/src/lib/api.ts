@@ -650,7 +650,7 @@ const EXPLAIN_PHASES: ReadonlySet<string> = new Set(["collecting-evidence", "gen
 const ASSISTANT_PHASES: ReadonlySet<string> = new Set(["understanding", "executing", "explaining"]);
 /** Event names the UI understands; anything else is ignored for forward compatibility. */
 const EXPLAIN_EVENTS: ReadonlySet<string> = new Set(["phase", "deterministic", "token", "final", "error"]);
-const ASSISTANT_EVENTS: ReadonlySet<string> = new Set(["accepted", "phase", "reply", "error"]);
+const ASSISTANT_EVENTS: ReadonlySet<string> = new Set(["accepted", "phase", "token", "reply", "error"]);
 
 function streamObject(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
@@ -740,6 +740,8 @@ function parseAssistantStreamEvent(eventName: string, payload: unknown, malforme
       if (typeof phase !== "string" || !ASSISTANT_PHASES.has(phase)) return null;
       return { type: "phase", phase: phase as AssistantPhase };
     }
+    case "token":
+      return typeof data.text === "string" ? { type: "token", text: data.text } : null;
     case "reply": {
       // Accept both `{ reply: AssistantIntentDto, latency_ms }` and a bare DTO.
       const wrapped = streamObject(data.reply);

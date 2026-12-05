@@ -167,6 +167,47 @@ from(bucket: "${config.INFLUX_BUCKET}")
   return points;
 }
 
+export interface SensorStatResult {
+  value: number;
+  /** When the min/max occurred (null for averages). */
+  at: Date | null;
+  samples: number;
+}
+
+/**
+ * min / max / mean of one numeric sensor between two instants. The sensor and
+ * function come from fixed allowlists and the instants are ISO strings, so
+ * nothing user-typed reaches the Flux text.
+ */
+export async function querySensorStat(
+  sensor: SensorName,
+  from: Date,
+  to: Date,
+  fn: "avg" | "min" | "max",
+): Promise<SensorStatResult | null> {
+  const meta = SENSOR_META[sensor];
+  const base = `
+from(bucket: "${config.INFLUX_BUCKET}")
+  |> range(start: ${from.toISOString()}, stop: ${to.toISOString()})
+  |> filter(fn: (r) => r._measurement == "${MEASUREMENT}")
+  |> filter(fn: (r) => r._field == "${meta.field}")
+  |> group()`;
+  const reducer = fn === "avg" ? "mean()" : fn === "min" ? "min()" : "max()";
+  const [aggregate, count] = await Promise.all([
+    queryApi.collectRows<{ _time?: string; _value?: unknown }>(`${base}\n  |> ${reducer}`),
+    queryApi.collectRows<{ _value?: unknown }>(`${base}\n  |> count()`),
+  ]);
+  const row = aggregate[0];
+  const raw = typeof row?._value === "number" ? row._value : Number(row?._value);
+  if (!row || !Number.isFinite(raw)) return null;
+  const samples = Number(count[0]?._value ?? 0);
+  return {
+    value: Math.round(raw * 10) / 10,
+    at: fn !== "avg" && row._time ? new Date(row._time) : null,
+    samples: Number.isFinite(samples) ? samples : 0,
+  };
+}
+
 export function sensorUnit(sensor: SensorName): string {
   return SENSOR_META[sensor].unit;
 }

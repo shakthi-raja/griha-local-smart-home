@@ -46,6 +46,8 @@ export type AssistantPhase = "understanding" | "executing" | "explaining";
 export type AssistantStreamEvent =
   | { type: "accepted"; text: string }
   | { type: "phase"; phase: AssistantPhase }
+  /** Conversational replies stream token by token before the final `reply`. */
+  | { type: "token"; text: string }
   | { type: "reply"; reply: AssistantIntentDto; latency_ms: number }
   | { type: "error"; message: string };
 

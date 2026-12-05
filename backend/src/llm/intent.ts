@@ -30,6 +30,9 @@ const intentSchema = z.object({
     "QUERY_SENSOR",
     "QUERY_HISTORY",
     "EXPLAIN_ACTION",
+    "LIST_RULES",
+    "MANAGE_RULE",
+    "QUERY_STATS",
     "CHAT",
     "UNKNOWN",
   ]),
@@ -43,10 +46,13 @@ const intentSchema = z.object({
   cycles: z.number().int().min(1).max(20).optional(),
   on_ms: z.number().int().min(250).max(10_000).optional(),
   off_ms: z.number().int().min(250).max(10_000).optional(),
-  delay_ms: z.number().int().min(1000).max(300_000).optional(),
+  delay_ms: z.number().int().min(1000).max(86_400_000).optional(),
   initial_state: z.enum(["ON", "OFF"]).optional(),
   final_state: z.enum(["ON", "OFF"]).optional(),
-  scene: z.enum(["all_off", "all_on"]).optional(),
+  scene: z.enum(["all_off", "all_on", "cozy", "focus"]).optional(),
+  rule_action: z.enum(["delete", "disable", "enable"]).optional(),
+  rule_query: z.string().max(80).optional(),
+  stat: z.enum(["avg", "min", "max"]).optional(),
   reply: z.string().max(400).optional(),
 });
 
@@ -71,7 +77,13 @@ export interface ParsedIntent {
   initial_state?: DeviceState;
   final_state?: DeviceState;
   restore?: boolean;
-  scene?: "all_off" | "all_on";
+  scene?: "all_off" | "all_on" | "cozy" | "focus";
+  /** MANAGE_RULE: what to do with the matched rule(s). */
+  rule_action?: "delete" | "disable" | "enable";
+  /** MANAGE_RULE: words used to find the rule (name, device or sensor). */
+  rule_query?: string;
+  /** QUERY_STATS: aggregate over the period. */
+  stat?: "avg" | "min" | "max";
   reply?: string;
 }
 
@@ -137,7 +149,7 @@ function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
         intent: "TIMED_ACTION",
         confidence,
         device: target,
-        delay_ms: Math.min(300_000, Math.max(1000, Math.round(delayMs))),
+        delay_ms: Math.min(86_400_000, Math.max(1000, Math.round(delayMs))),
         initial_state: raw.initial_state,
         final_state: finalState,
         reply: raw.reply,
@@ -182,10 +194,10 @@ function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
       return { intent: "DEVICE_STATUS", confidence, device, reply: raw.reply };
     }
     case "SCENE":
-      if (raw.scene !== "all_off" && raw.scene !== "all_on") return null;
+      if (!raw.scene) return null;
       return { intent: "SCENE", confidence, scene: raw.scene, reply: raw.reply };
     case "CANCEL_EFFECT":
-      return { intent: "CANCEL_EFFECT", confidence, reply: raw.reply };
+      return { intent: "CANCEL_EFFECT", confidence, device, reply: raw.reply };
     case "HELP":
       return { intent: "HELP", confidence, reply: raw.reply };
 
@@ -198,8 +210,17 @@ function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
       return { intent: "EXPLAIN_ACTION", confidence, device, reply: raw.reply };
     case "CREATE_AUTOMATION":
       return { intent: "CREATE_AUTOMATION", confidence, device, reply: raw.reply };
+    case "LIST_RULES":
+      return { intent: "LIST_RULES", confidence };
+    case "MANAGE_RULE":
+      if (!raw.rule_action) return null;
+      return { intent: "MANAGE_RULE", confidence, rule_action: raw.rule_action, rule_query: raw.rule_query ?? text };
+    case "QUERY_STATS":
+      if (!sensor || !SENSORS.includes(sensor)) return null;
+      return { intent: "QUERY_STATS", confidence, sensor, period, stat: raw.stat ?? "avg" };
     case "CHAT":
-      return { intent: "CHAT", confidence: Math.max(confidence, 0.6), reply: raw.reply };
+      // The model's own reply is ignored: CHAT replies come from the chat path.
+      return { intent: "CHAT", confidence: Math.max(confidence, 0.6) };
     case "UNKNOWN":
     default:
       return {
@@ -224,7 +245,7 @@ function looksConversational(text: string): boolean {
   const value = text.toLowerCase();
   if (value.length > 220) return false;
   if (
-    /\b(?:light|lights|lamp|lamps|fan|light[123]|ceiling|desk|ambient|turn|switch|toggle|blink|flash|timer|delay|automation|rule|status|temperature|humidity|brightness|occupancy|motion|sensor|scene|everything|good night|explain|why)\b/.test(
+    /\b(?:light|lights|lamp|lamps|fan|light[123]|ceiling|desk|ambient|turn|switch|toggle|blink|flash|timer|delay|automation|automations|rule|rules|status|temperature|hot|cold|warm|dark|bright|dim|cozy|average|humidity|brightness|occupancy|motion|sensor|scene|everything|good night|explain|why)\b/.test(
       value,
     )
   ) {
@@ -263,6 +284,12 @@ function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
       return Boolean(parsed.sensor);
     case "QUERY_HISTORY":
       return Boolean(parsed.period);
+    case "LIST_RULES":
+      return true;
+    case "MANAGE_RULE":
+      return Boolean(parsed.rule_action);
+    case "QUERY_STATS":
+      return Boolean(parsed.sensor && parsed.stat);
     case "CREATE_AUTOMATION":
       return parseRuleFallback(text) !== null;
     case "UNKNOWN":

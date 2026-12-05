@@ -64,6 +64,9 @@ const INTENT_LABEL: Record<IntentKind, string> = {
   SCENE: "Scene",
   CANCEL_EFFECT: "Cancel timer",
   HELP: "Help",
+  LIST_RULES: "Automations",
+  MANAGE_RULE: "Rule update",
+  QUERY_STATS: "Sensor stats",
   UNKNOWN: "General",
 };
 
@@ -77,7 +80,7 @@ const INITIAL_MESSAGES: ChatMessage[] = [
   {
     id: "welcome",
     role: "assistant",
-    text: "Good evening. I run on the computer in this room — no cloud. I can switch the lights and the fan, create automation rules, read the sensors, and explain why the room did something. What do you need?",
+    text: "Hi! I run on the computer in this room — no cloud. I can switch the lights and the fan, create automation rules, read the sensors, and explain why the room did something. What do you need?",
   },
 ];
 
@@ -191,6 +194,8 @@ export function AssistantView() {
   const [thinking, setThinking] = useState(false);
   const [thinkingSeconds, setThinkingSeconds] = useState(0);
   const [phase, setPhase] = useState<AssistantPhase | null>(null);
+  /** Conversational reply text as it streams in (cleared when the final reply lands). */
+  const [draftReply, setDraftReply] = useState("");
   const [requestMode, setRequestMode] = useState<"stream" | "fallback">("stream");
   const [speakReplies, setSpeakReplies] = useState(false);
   const [audioState, setAudioState] = useState<"idle" | "requesting" | "playing">("idle");
@@ -417,6 +422,7 @@ export function AssistantView() {
       setAudioFailed(false);
       setThinking(true);
       setPhase(null);
+      setDraftReply("");
       setRequestMode("stream");
       const sessionId = assistantSessionId();
       streamAbortRef.current?.abort();
@@ -456,6 +462,7 @@ export function AssistantView() {
               onEvent: (event) => {
                 if (controller.signal.aborted) return;
                 if (event.type === "phase") setPhase(event.phase);
+                else if (event.type === "token") setDraftReply((previous) => previous + event.text);
                 else if (event.type === "reply") streamedReply = event.reply;
               },
             },
@@ -506,6 +513,7 @@ export function AssistantView() {
           streamAbortRef.current = null;
           setThinking(false);
           setPhase(null);
+          setDraftReply("");
         }
       }
     },
@@ -717,7 +725,28 @@ export function AssistantView() {
               </div>
             ) : null}
 
-            {thinking ? (
+            {thinking && draftReply.trim().length > 0 ? (
+              <div className="flex items-start gap-2.5" aria-label="The assistant is replying">
+                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg" style={{ backgroundColor: "var(--lamp)", color: "var(--lamp-ink)" }}>
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
+                </span>
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <div className="max-w-[85%] rounded-2xl rounded-tl-md border border-line bg-bg-soft px-3.5 py-2.5 text-sm leading-relaxed text-fg" aria-live="polite">
+                    {draftReply.trimStart()}
+                    <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm align-middle" style={{ backgroundColor: "var(--subtle)" }} aria-hidden />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={cancelThinking}
+                    className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-2xs font-semibold text-muted transition-colors hover:border-[color:var(--line-strong)] hover:bg-raised hover:text-fg"
+                    aria-label="Stop the reply"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" strokeWidth={2} aria-hidden />
+                    Stop
+                  </button>
+                </div>
+              </div>
+            ) : thinking ? (
               <div className="flex items-start gap-2.5" aria-label="The assistant is thinking">
                 <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg" style={{ backgroundColor: "var(--lamp)", color: "var(--lamp-ink)" }}>
                   <Sparkles className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />

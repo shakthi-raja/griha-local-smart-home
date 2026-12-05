@@ -67,6 +67,13 @@ const envSchema = z.object({
    * a multi-second model swap between a chat turn and an explanation.
    */
   OLLAMA_EXPLAIN_MODEL: z.string().default("qwen2.5:1.5b-instruct"),
+  /**
+   * CPU threads per generation. Measured on the i3-1115G4 (2 cores / 4
+   * threads): 3 threads generate ~15% faster than 4 and leave headroom for
+   * the backend and whisper.cpp. Every call must use the same value - a
+   * change makes Ollama reload the model.
+   */
+  OLLAMA_NUM_THREAD: z.coerce.number().int().min(1).max(64).default(3),
   LLM_ENABLED: z
     .string()
     .default("false")

@@ -225,6 +225,9 @@ export type IntentKind =
   | "QUERY_SENSOR"
   | "QUERY_HISTORY"
   | "EXPLAIN_ACTION"
+  | "LIST_RULES"
+  | "MANAGE_RULE"
+  | "QUERY_STATS"
   | "CHAT"
   | "UNKNOWN";
 

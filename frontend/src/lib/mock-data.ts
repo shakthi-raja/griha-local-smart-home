@@ -960,7 +960,7 @@ export function mockAssistant(text: string): AssistantReply {
     return {
       intent: "UNKNOWN",
       confidence: 0.5,
-      reply: "Good evening. I run on the machine in this room — no cloud. I can switch the lights and fan, create automation rules, and explain why the room did something. What do you need?",
+      reply: "Hi! I run on the machine in this room — no cloud. I can switch the lights and fan, create automation rules, and explain why the room did something. What do you need?",
     };
   }
 
@@ -1068,9 +1068,11 @@ function unitFor(sensor: RuleDraft["conditions"][number]["sensor_type"]): string
 
 export const ASSISTANT_SUGGESTIONS = [
   "Turn off all the lights",
+  "Cozy mode",
   "Why did the desk lamp turn on?",
-  "How warm is the room right now?",
-  "Fan on when it is above 29 °C",
+  "Average temperature today?",
+  "Turn on the lights at 7 pm",
+  "List my automations",
 ];
 
 export const EXPLAIN_PRESETS = [

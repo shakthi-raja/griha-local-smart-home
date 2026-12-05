@@ -37,6 +37,10 @@ interface Parsed {
   initial_state?: string;
   final_state?: string;
   scene?: string;
+  rule_action?: string;
+  rule_query?: string;
+  stat?: string;
+  reply?: string;
 }
 
 interface Case {
@@ -63,6 +67,8 @@ const CATEGORIES = [
   "safety",
   "out-of-scope",
   "robustness",
+  "comfort",
+  "rules/stats",
 ] as const;
 type Category = (typeof CATEGORIES)[number];
 
@@ -144,6 +150,24 @@ const cases: Case[] = [
   { text: "what can you do?", intent: "HELP", category: "scenes/help/cancel" },
   { text: "cancel the timer", intent: "CANCEL_EFFECT", category: "scenes/help/cancel" },
   { text: "stop that", intent: "CANCEL_EFFECT", category: "scenes/help/cancel" },
+  { text: "make the room cozy", intent: "SCENE", category: "scenes/help/cancel", check: (p) => p.scene === "cozy" },
+  { text: "study mode", intent: "SCENE", category: "scenes/help/cancel", check: (p) => p.scene === "focus" },
+
+  // ------------------------------------------- comfort, schedules, honesty
+  { text: "I'm feeling hot", intent: "DEVICE_CONTROL", category: "comfort", check: (p) => p.device === "fan" && p.state === "ON" },
+  { text: "it's too dark in here", intent: "DEVICE_CONTROL", category: "comfort", check: (p) => p.device === "light1" && p.state === "ON" },
+  { text: "is the room warm", intent: "QUERY_SENSOR", category: "comfort", check: (p) => p.sensor === "temperature" },
+  { text: "turn on the lights at 7pm", intent: "TIMED_ACTION", category: "comfort", check: (p) => p.final_state === "ON" && !p.initial_state && (p.delay_ms ?? 0) >= 1000 },
+  { text: "turn off the fan in 2 hours", intent: "TIMED_ACTION", category: "comfort", check: (p) => p.delay_ms === 7_200_000 },
+  { text: "dim the desk lamp", intent: "CHAT", category: "comfort", check: (p) => /can't dim/.test(p.reply ?? "") },
+  { text: "set the temperature to 22", intent: "CHAT", category: "comfort", check: (p) => /no AC or heater/.test(p.reply ?? "") },
+
+  // ------------------------------------------------ automations + statistics
+  { text: "list my automations", intent: "LIST_RULES", category: "rules/stats" },
+  { text: "delete the fan rule", intent: "MANAGE_RULE", category: "rules/stats", check: (p) => p.rule_action === "delete" && p.rule_query === "fan" },
+  { text: "pause the evening desk lamp automation", intent: "MANAGE_RULE", category: "rules/stats", check: (p) => p.rule_action === "disable" },
+  { text: "what was the average temperature today", intent: "QUERY_STATS", category: "rules/stats", check: (p) => p.sensor === "temperature" && p.stat === "avg" && p.period === "today" },
+  { text: "what was the highest humidity yesterday", intent: "QUERY_STATS", category: "rules/stats", check: (p) => p.sensor === "humidity" && p.stat === "max" && p.period === "yesterday" },
 
   // -------------------------------------------------------------- automation
   { text: "turn on the lights when someone enters the room and it is dark", intent: "CREATE_AUTOMATION", category: "automation" },

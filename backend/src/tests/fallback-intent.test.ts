@@ -19,6 +19,7 @@ import {
   normalizeDevice,
   normalizeState,
   normalizeTypos,
+  parseClockDelayMs,
   parseIntentFallback,
   parseSocialFallback,
 } from "../llm/fallback";
@@ -215,10 +216,12 @@ describe("parseIntentFallback — timers", () => {
     assert.equal(parsed.final_state, "OFF");
   });
 
-  it("converts minutes to milliseconds and caps the delay at 5 minutes", () => {
+  it("converts minutes and hours to milliseconds and caps the delay at 24 hours", () => {
     assert.equal(parseIntentFallback("turn on the fan in 2 minutes").delay_ms, 120_000);
-    // 10 minutes exceeds the 300 000 ms safety cap.
-    assert.equal(parseIntentFallback("turn on the fan in 10 minutes").delay_ms, 300_000);
+    assert.equal(parseIntentFallback("turn on the fan in 10 minutes").delay_ms, 600_000);
+    assert.equal(parseIntentFallback("turn off the lights in 2 hours").delay_ms, 7_200_000);
+    assert.equal(parseIntentFallback("turn off the fan in half an hour").delay_ms, 1_800_000);
+    assert.equal(parseIntentFallback("turn off the fan in 30 hours").delay_ms, 86_400_000);
   });
 });
 
@@ -365,5 +368,85 @@ describe("parseIntentFallback — refusals", () => {
     assert.equal(parsed.intent, "UNKNOWN");
     assert.equal(parsed.confidence, 0.95);
     assert.match(parsed.reply ?? "", /instructions|credentials/i);
+  });
+});
+
+describe("parseClockDelayMs — schedules at a clock time", () => {
+  const now = new Date(2026, 10, 20, 12, 0, 0);
+  it("schedules later today and rolls over to tomorrow", () => {
+    assert.equal(parseClockDelayMs("turn on the lights at 7pm", now), 7 * 3_600_000);
+    assert.equal(parseClockDelayMs("at 19:30", now), 7.5 * 3_600_000);
+    assert.equal(parseClockDelayMs("at 6:00 am", now), 18 * 3_600_000);
+    assert.equal(parseClockDelayMs("at noon", now), 24 * 3_600_000);
+  });
+  it("ignores an ambiguous bare hour", () => {
+    assert.equal(parseClockDelayMs("blink the light at 7", now), undefined);
+  });
+  it("turns 'turn on the lights at 7pm' into a timer, not an immediate command", () => {
+    const parsed = parseIntentFallback("turn on the lights at 7pm");
+    assert.equal(parsed.intent, "TIMED_ACTION");
+    assert.equal(parsed.final_state, "ON");
+    assert.equal(parsed.initial_state, undefined);
+  });
+});
+
+describe("parseIntentFallback — comfort phrases act, questions and rules do not", () => {
+  it("maps feelings and moods to real actions", () => {
+    assert.deepEqual(pick(parseIntentFallback("I'm feeling hot")), { intent: "DEVICE_CONTROL", device: "fan", state: "ON" });
+    assert.deepEqual(pick(parseIntentFallback("it's freezing in here")), { intent: "DEVICE_CONTROL", device: "fan", state: "OFF" });
+    assert.deepEqual(pick(parseIntentFallback("it's too dark in here")), { intent: "DEVICE_CONTROL", device: "light1", state: "ON" });
+    assert.equal(parseIntentFallback("make the room cozy").scene, "cozy");
+    assert.equal(parseIntentFallback("study mode").scene, "focus");
+  });
+  it("does not act on questions or rule requests", () => {
+    assert.notEqual(parseIntentFallback("is the room warm").intent, "DEVICE_CONTROL");
+    assert.notEqual(parseIntentFallback("why is it so hot").intent, "DEVICE_CONTROL");
+    assert.equal(parseIntentFallback("turn on the fan when it's hot").intent, "CREATE_AUTOMATION");
+  });
+});
+
+describe("parseIntentFallback — honest replies for missing hardware", () => {
+  it("refuses dimming and thermostat requests without acting", () => {
+    for (const text of ["dim the desk lamp", "set the lights to 50%", "set the temperature to 22", "turn on the AC"]) {
+      const parsed = parseIntentFallback(text);
+      assert.equal(parsed.intent, "CHAT", text);
+      assert.ok(parsed.reply && parsed.reply.length > 0, text);
+    }
+    assert.equal(parseIntentFallback("what's the brightness").intent, "QUERY_SENSOR");
+  });
+});
+
+describe("parseIntentFallback — automations and statistics", () => {
+  it("lists and manages rules", () => {
+    assert.equal(parseIntentFallback("list my automations").intent, "LIST_RULES");
+    assert.equal(parseIntentFallback("what rules do I have").intent, "LIST_RULES");
+    const del = parseIntentFallback("delete the fan rule");
+    assert.equal(del.intent, "MANAGE_RULE");
+    assert.equal(del.rule_action, "delete");
+    assert.equal(del.rule_query, "fan");
+    assert.equal(parseIntentFallback("pause the night light automation").rule_action, "disable");
+    assert.equal(parseIntentFallback("turn off the fan rule").rule_action, "disable");
+    assert.equal(parseIntentFallback("resume the fan rule").rule_action, "enable");
+    assert.equal(parseIntentFallback("create a rule to turn on the fan when it is above 30 degrees").intent, "CREATE_AUTOMATION");
+    assert.equal(parseIntentFallback("why did the night rule turn on the fan").intent, "EXPLAIN_ACTION");
+  });
+  it("parses sensor statistics", () => {
+    assert.deepEqual(pickStats(parseIntentFallback("what was the average temperature today")), { intent: "QUERY_STATS", sensor: "temperature", stat: "avg", period: "today" });
+    assert.deepEqual(pickStats(parseIntentFallback("what was the hottest it got yesterday")), { intent: "QUERY_STATS", sensor: "temperature", stat: "max", period: "yesterday" });
+    assert.deepEqual(pickStats(parseIntentFallback("lowest humidity this week")), { intent: "QUERY_STATS", sensor: "humidity", stat: "min", period: "last_7_days" });
+  });
+});
+
+function pick(parsed: { intent: string; device?: string; state?: string }) {
+  return { intent: parsed.intent, device: parsed.device, state: parsed.state };
+}
+function pickStats(parsed: { intent: string; sensor?: string; stat?: string; period?: string }) {
+  return { intent: parsed.intent, sensor: parsed.sensor, stat: parsed.stat, period: parsed.period };
+}
+
+describe("parseIntentFallback — scoped cancel", () => {
+  it("keeps the device when cancelling a specific timer", () => {
+    assert.equal(parseIntentFallback("cancel the fan timer").device, "fan");
+    assert.equal(parseIntentFallback("cancel the timer").device, undefined);
   });
 });

@@ -24,7 +24,13 @@ export interface ParsedIntent {
   initial_state?: DeviceState;
   final_state?: DeviceState;
   restore?: boolean;
-  scene?: "all_off" | "all_on";
+  scene?: "all_off" | "all_on" | "cozy" | "focus";
+  /** MANAGE_RULE: what to do with the matched rule(s). */
+  rule_action?: "delete" | "disable" | "enable";
+  /** MANAGE_RULE: words used to find the rule (name, device or sensor). */
+  rule_query?: string;
+  /** QUERY_STATS: aggregate over the period. */
+  stat?: "avg" | "min" | "max";
   reply?: string;
 }
 
@@ -178,7 +184,7 @@ export function detectSensor(text: string): SensorType | undefined {
 export function detectPeriod(text: string): string {
   const value = text.toLowerCase();
   if (/yesterday/.test(value)) return "yesterday";
-  if (/last week|7 days|seven days/.test(value)) return "last_7_days";
+  if (/last week|this week|past week|7 days|seven days/.test(value)) return "last_7_days";
   if (/last (?:24|twenty[- ]four) hours|last day|past day/.test(value)) return "last_24_hours";
   if (/last hour|past hour/.test(value)) return "last_hour";
   if (/today|tonight|this morning|this afternoon|this evening/.test(value)) return "today";
@@ -253,22 +259,163 @@ function collectDevices(text: string): Array<DeviceName | "all_lights"> {
 }
 
 /** "after 10 seconds", "in 2 minutes", "for 30 s" -> milliseconds (1000..300000). */
+/** Longest timer the assistant schedules (matches EFFECT_LIMITS.maxDelayMs). */
+export const MAX_TIMER_MS = 86_400_000;
+
+const WORD_NUMBERS: Record<string, number> = {
+  a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  fifteen: 15, twenty: 20, thirty: 30, forty: 40, "forty-five": 45, sixty: 60, half: 0.5,
+};
+
 function parseDelayMs(text: string): number | undefined {
-  const match = /(?:after|in|for)\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m)\b/.exec(text);
+  const value = text.replace(/\bhalf an hour\b/g, "30 minutes");
+  const match =
+    /(?:after|in|for)\s+(\d+(?:\.\d+)?|a|an|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|forty-five|sixty)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/.exec(
+      value,
+    );
   if (!match) return undefined;
-  const amount = Number.parseInt(match[1] ?? "", 10);
+  const rawAmount = match[1] ?? "";
+  const amount = WORD_NUMBERS[rawAmount] ?? Number.parseFloat(rawAmount);
   if (!Number.isFinite(amount) || amount <= 0) return undefined;
   const unit = match[2] ?? "s";
-  const ms = unit.startsWith("m") ? amount * 60_000 : amount * 1_000;
-  return Math.min(300_000, Math.max(1_000, ms));
+  const ms = unit.startsWith("h") ? amount * 3_600_000 : unit.startsWith("m") ? amount * 60_000 : amount * 1_000;
+  return Math.min(MAX_TIMER_MS, Math.max(1_000, Math.round(ms)));
 }
 
-function timedActionReply(delayMs: number, initial: DeviceState | null, final: DeviceState, device: string): string {
+/**
+ * "at 7pm", "at 19:30", "at 6:45 am", "at noon" -> milliseconds until the next
+ * occurrence of that local time (always in the future, at most 24 h ahead).
+ */
+export function parseClockDelayMs(text: string, now: Date = new Date()): number | undefined {
+  let hour: number;
+  let minute = 0;
+  if (/\bat\s+noon\b/.test(text)) hour = 12;
+  else if (/\bat\s+midnight\b/.test(text)) hour = 0;
+  else {
+    const match = /\bat\s+(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|o'?clock)?(?=\s|$|[.,!?])/.exec(text);
+    if (!match) return undefined;
+    hour = Number.parseInt(match[1] ?? "", 10);
+    minute = match[2] ? Number.parseInt(match[2], 10) : 0;
+    const suffix = (match[3] ?? "").replace(/\./g, "");
+    // A bare "at 7" (no minutes, no am/pm) is too ambiguous to schedule.
+    if (!match[2] && !suffix) return undefined;
+    if (hour > 23 || minute > 59) return undefined;
+    if (suffix === "pm" && hour < 12) hour += 12;
+    if (suffix === "am" && hour === 12) hour = 0;
+  }
+  const target = new Date(now);
+  target.setHours(hour, minute, 0, 0);
+  if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+  return Math.min(MAX_TIMER_MS, Math.max(1_000, target.getTime() - now.getTime()));
+}
+
+/** "in 45 seconds", "in 5 minutes", "at 7:00 PM" style wording for a delay. */
+export function describeDelay(delayMs: number, now: Date = new Date()): string {
   const seconds = Math.round(delayMs / 1000);
-  const label = device === "all_lights" ? "all the lights" : device;
-  if (initial === "ON") return `Turning on ${label} now and off in ${seconds} seconds.`;
-  if (initial === "OFF") return `Turning off ${label} now and on in ${seconds} seconds.`;
-  return `Turning ${final === "ON" ? "on" : "off"} ${label} in ${seconds} seconds.`;
+  if (seconds < 90) return `in ${seconds} seconds`;
+  if (seconds < 3600) return `in ${Math.round(seconds / 60)} minutes`;
+  const at = new Date(now.getTime() + delayMs);
+  return `at ${at.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true })}`;
+}
+
+const FRIENDLY_LABELS: Record<string, string> = {
+  light1: "the ceiling light",
+  light2: "the desk lamp",
+  light3: "the ambient light",
+  fan: "the fan",
+  all_lights: "all the lights",
+};
+
+export function timedActionReply(delayMs: number, initial: DeviceState | null, final: DeviceState, device: string): string {
+  const when = describeDelay(delayMs);
+  const label = FRIENDLY_LABELS[device] ?? device;
+  if (initial === "ON") return `Turning on ${label} now and off ${when}.`;
+  if (initial === "OFF") return `Turning off ${label} now and on ${when}.`;
+  return `I'll turn ${final === "ON" ? "on" : "off"} ${label} ${when}.`;
+}
+
+/* ------------------------------------------------------- comfort + honesty */
+
+const NO_DIMMING_REPLY =
+  "The lights are on/off relays, so I can't dim them. I can switch the ceiling light off and leave the ambient light on for a softer feel — just say \"cozy mode\".";
+const NO_THERMOSTAT_REPLY =
+  "There's no AC or heater here, only the fan. I can turn the fan on now, or make a rule like \"turn the fan on when it's above 28 degrees\".";
+
+interface ComfortMatch {
+  parsed: ParsedIntent;
+}
+
+/** Feelings and moods ("I'm hot", "too dark", "cozy mode") mapped to real actions. */
+function parseComfort(text: string): ComfortMatch | null {
+  // Rules ("turn on the fan when it's hot") and questions ("why is it so hot",
+  // "is it warm?") are not requests to act now.
+  if (/\b(?:when|whenever|if|every time|each time|rule|automation)\b/.test(text)) return null;
+  if (/^(?:why|what|how|is|are|does|do|did|was|were|when|which|who)\b/.test(text)) return null;
+  const feeling = /\b(?:i'?m|i am|feeling|feel|it'?s|its|it is|so|too|really|very|room is)\b/;
+  if (feeling.test(text) && /\b(?:hot|warm|stuffy|sweating|sweaty|boiling|humid)\b/.test(text) && !/\?$/.test(text)) {
+    return { parsed: { intent: "DEVICE_CONTROL", confidence: 0.85, device: "fan", state: "ON", reply: "Turning on the fan." } };
+  }
+  if (feeling.test(text) && /\b(?:cold|chilly|freezing|cool)\b/.test(text) && !/\?$/.test(text)) {
+    return { parsed: { intent: "DEVICE_CONTROL", confidence: 0.85, device: "fan", state: "OFF", reply: "Turning off the fan." } };
+  }
+  if (/\b(?:too dark|it'?s dark|so dark|can'?t see|cannot see|need (?:some )?light|more light)\b/.test(text)) {
+    return { parsed: { intent: "DEVICE_CONTROL", confidence: 0.85, device: "light1", state: "ON", reply: "Turning on the ceiling light." } };
+  }
+  if (/\b(?:too bright|so bright|hurts my eyes|less light)\b/.test(text)) {
+    return { parsed: { intent: "DEVICE_CONTROL", confidence: 0.85, device: "light1", state: "OFF", reply: "Turning off the ceiling light." } };
+  }
+  if (/\b(?:cozy|cosy|relax(?:ing)?|chill(?: mode)?|movie(?: mode| time)?|mood light(?:ing)?|romantic|wind down)\b/.test(text)) {
+    return { parsed: { intent: "SCENE", confidence: 0.9, scene: "cozy", reply: "Cozy mode: ambient light on, the others off." } };
+  }
+  if (/\b(?:focus|study|studying|reading|read mode|work mode|working|homework)\b/.test(text) && !/\bwhy\b/.test(text)) {
+    return { parsed: { intent: "SCENE", confidence: 0.9, scene: "focus", reply: "Focus mode: ceiling light and desk lamp on." } };
+  }
+  return null;
+}
+
+const STAT_WORDS: Array<[RegExp, "avg" | "min" | "max"]> = [
+  [/\b(?:average|avg|mean|typical)\b/, "avg"],
+  [/\b(?:max(?:imum)?|highest|hottest|peak|warmest|most)\b/, "max"],
+  [/\b(?:min(?:imum)?|lowest|coldest|coolest|least)\b/, "min"],
+];
+
+function parseStats(text: string): ParsedIntent | null {
+  const stat = STAT_WORDS.find(([pattern]) => pattern.test(text))?.[1];
+  if (!stat) return null;
+  const sensor = detectSensor(text) ?? (/\b(?:hottest|coldest|warmest|coolest)\b/.test(text) ? "temperature" : undefined);
+  if (!sensor || sensor === "occupancy" || sensor === "distance") return null;
+  const period = /\b(?:today|yesterday|week|7 days|hour|24 hours|day)\b/.test(text) ? detectPeriod(text) : "today";
+  return { intent: "QUERY_STATS", confidence: 0.9, sensor, stat, period, reply: "Checking the sensor history." };
+}
+
+function parseRuleManagement(text: string): ParsedIntent | null {
+  const mentionsRule = /\b(?:rules?|automations?)\b/.test(text);
+  if (!mentionsRule) return null;
+  // Explanations and new rules ("create a rule to turn on the fan when ...")
+  // are handled elsewhere even though they contain "turn on" + "rule".
+  if (/^(?:why|how come|explain)\b|\bwhy (?:did|was|is)\b/.test(text)) return null;
+  if (/\b(?:when|whenever|if|every time|each time|create|add|make|new|set up|setup)\b/.test(text)) return null;
+  if (
+    /^(?:list|show|tell me|what|which|do i have|any|how many|read)\b|\b(?:my|all|active|current)\s+(?:rules|automations)\b|^(?:rules|automations)[?.!]*$/.test(text) &&
+    !/\b(?:delete|remove|disable|pause|enable|resume|create|add|make)\b/.test(text)
+  ) {
+    return { intent: "LIST_RULES", confidence: 0.95, reply: "Here are your automations." };
+  }
+  const action: "delete" | "disable" | "enable" | undefined = /\b(?:delete|remove|get rid of|erase)\b/.test(text)
+    ? "delete"
+    : /\b(?:disable|pause|deactivate|stop|turn off|switch off|mute)\b/.test(text)
+      ? "disable"
+      : /\b(?:enable|resume|reactivate|activate|turn on|switch on|unpause)\b/.test(text)
+        ? "enable"
+        : undefined;
+  if (!action) return null;
+  // Strip the verb and filler so what remains identifies the rule.
+  const query = text
+    .replace(/\b(?:please|can you|could you|the|my|a|an|that|this|rule|rules|automation|automations|delete|remove|get rid of|erase|disable|pause|deactivate|stop|turn off|switch off|mute|enable|resume|reactivate|activate|turn on|switch on|unpause|called|named)\b/g, " ")
+    .replace(/[^a-z0-9 °]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return { intent: "MANAGE_RULE", confidence: 0.9, rule_action: action, rule_query: query, reply: "Updating that automation." };
 }
 
 /** Deterministic intent parser. */
@@ -293,6 +440,30 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
   if (social) {
     return { intent: "CHAT", confidence: 0.99, reply: social };
   }
+
+  // Rule management must win over CREATE_AUTOMATION ("turn off the fan rule").
+  const ruleManagement = parseRuleManagement(text);
+  if (ruleManagement) return ruleManagement;
+
+  // Honest answers for hardware this room does not have.
+  if (/\b(?:dim|dimmer|dimmed|brighten|brighter)\b/.test(text) || (/\bbrightness\b/.test(text) && /\b(?:set|change|lower|raise|increase|decrease|reduce)\b/.test(text)) || (/\d+\s*(?:%|percent)/.test(text) && /\b(?:light|lamp|lights)\b/.test(text))) {
+    return { intent: "CHAT", confidence: 0.95, reply: NO_DIMMING_REPLY };
+  }
+  if (/\bthermostat\b|\b(?:ac|a\.c\.?|air ?con(?:ditioner|ditioning)?|heater|heating)\b/.test(text) || (/\b(?:set|change|make|keep|lower|raise|increase|decrease)\b/.test(text) && /\btemperature\b/.test(text) && /\b(?:to|at)\s+\d+/.test(text))) {
+    return { intent: "CHAT", confidence: 0.95, reply: NO_THERMOSTAT_REPLY };
+  }
+
+  const stats = parseStats(text);
+  if (stats) return stats;
+
+  // "is the room warm?", "is it cold in here" -> the temperature, answered instantly.
+  if (/^(?:is|are|does|do|how)\b/.test(text) && /\b(?:hot|warm|cold|cool|chilly|stuffy|freezing)\b/.test(text) && !/\b(?:fan|light|lamp|why)\b/.test(text)) {
+    return { intent: "QUERY_SENSOR", confidence: 0.9, sensor: "temperature", reply: "Let me check the temperature." };
+  }
+
+  // Timers and schedules come before comfort phrases ("turn on the fan at 7pm").
+  const comfort = parseComfort(text);
+  if (comfort && parseDelayMs(text) === undefined && parseClockDelayMs(text) === undefined) return comfort.parsed;
 
   if (/^(?:why|how come)\b|\bwhy did\b|\bwhy was\b|\bwhy is\b|\bexplain\b|\breason\b/.test(text)) {
     return {
@@ -331,7 +502,9 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
 
   if (/^(?:please\s+)?(?:cancel|stop|abort|kill)\b.*\b(?:timer|effect|blink|countdown|reminder)\b/.test(text) ||
       /^(?:stop|cancel)(?: that| it)?[.!?]*$/.test(text)) {
-    return { intent: "CANCEL_EFFECT", confidence: 0.95, reply: "Cancelling the timer." };
+    // "cancel the fan timer" only cancels jobs on the fan.
+    const scope = collectDevices(text)[0] ?? device;
+    return { intent: "CANCEL_EFFECT", confidence: 0.95, device: scope, reply: "Cancelling the timer." };
   }
 
   if (/\b(?:good\s*night|night\s*night|sleep\s*time|going to bed|leaving home|i'?m leaving|away mode)\b/.test(text)) {
@@ -374,7 +547,7 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
   }
 
   // ---------------------------------------------------- delayed on/off (timed action)
-  const delayMs = parseDelayMs(text);
+  const delayMs = parseDelayMs(text) ?? (state ? parseClockDelayMs(text) : undefined);
   if (delayMs !== undefined) {
     const mentionsTurnOn = /\b(?:turn|switch|put)\b[^.]*?\bon\b/.test(text) || /\bturn\s+on\b/.test(text);
     const mentionsTurnOff = /\b(?:turn|switch|put)\b[^.]*?\boff\b/.test(text) || /\bturn\s+off\b/.test(text) || /\bit\s+off\b/.test(text);

@@ -92,6 +92,9 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
           sse.send({ type: "phase", phase });
         },
         sse.signal,
+        (token) => {
+          if (!sse.signal.aborted) sse.send({ type: "token", text: token });
+        },
       );
       // The client may have gone away while the last step was finishing: the
       // contract forbids a reply after cancellation.

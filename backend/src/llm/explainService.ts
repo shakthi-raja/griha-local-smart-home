@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { config } from "../config";
+import { deviceStore } from "../services/deviceStore";
 import { rows } from "../db/mysql";
 import { querySensorSnapshotAround } from "../db/influx";
 import { logger } from "../logger";
@@ -202,8 +203,15 @@ function groundingViolation(
   generated: string,
   rule: AutomationRuleDto | null,
   device?: string | null,
+  triggeredBy?: string | null,
 ): boolean {
   const lower = generated.toLowerCase();
+  // Attribution must match the record: an assistant (typed or spoken) command
+  // is not "manual", a dashboard click is not "voice", and nothing in the log
+  // says whether an assistant command was spoken.
+  if (/\bvoice\b|\bspoken\b|\bsaid\b/.test(lower)) return true;
+  if (triggeredBy === "llm" && /\bmanual(?:ly)?\b/.test(lower)) return true;
+  if (triggeredBy === "manual" && /\bassistant\b/.test(lower)) return true;
   // The answer must name the device it is about: "The light turned off due to
   // manual action" is grounded but useless to the user. Device keys and the
   // friendly fixture names are both accepted.
@@ -218,6 +226,19 @@ function groundingViolation(
     if (!accepted.some((label) => lower.includes(label))) return true;
   }
   if (rule) return !lower.includes(rule.rule_name.toLowerCase());
+  // No rule: the recorded trigger is the whole cause. Sensor readings are
+  // context only, so "because the room was empty" would be invented causality,
+  // and the answer must name who actually did it.
+  if (/\b(?:because|due to|since|as)\b[^.]*\b(?:occupancy|occupied|empty|nobody|no one|motion|temperature|humidity|brightness|dark|sensor|hot|warm|cold)\b/.test(lower)) {
+    return true;
+  }
+  const attribution: Record<string, RegExp> = {
+    llm: /\bassistant\b/,
+    manual: /\bmanual(?:ly)?\b|\bdashboard\b|\bby you\b|\buser\b|\btouch\b/,
+    device: /\btouch\b|\bswitch\b|\blocal(?:ly)?\b|\bpanel\b|\bboard\b/,
+  };
+  const expected = triggeredBy ? attribution[triggeredBy] : undefined;
+  if (expected && !expected.test(lower)) return true;
   const mentionsLoadedRule = automationEngine
     .listLoadedRules()
     .some((candidate) => lower.includes(candidate.rule_name.toLowerCase()));
@@ -255,7 +276,7 @@ async function loadActionContext(actionId: number): Promise<ActionContext | null
 /** Pick the action the user is most likely asking about. */
 async function findRelevantActionId(question: string, deviceHint?: string): Promise<number | null> {
   const text = question.toLowerCase();
-  const stateHint =
+  const explicitState: "ON" | "OFF" | undefined =
     /turn(?:ed)?\s+on|switch(?:ed)?\s+on|went\s+on|activ(?:e|ated)|switched\s+on/.test(text)
       ? "ON"
       : /turn(?:ed)?\s+off|switch(?:ed)?\s+off|went\s+off|deactiv(?:e|ated)|switched\s+off/.test(text)
@@ -263,31 +284,36 @@ async function findRelevantActionId(question: string, deviceHint?: string): Prom
         : undefined;
   const device = normalizeDevice(deviceHint ?? question);
   const deviceKey = device && device !== "all_lights" ? device : undefined;
+  // "Why is the fan on?" asks about the CURRENT state: explain the action that
+  // produced it, not a later command that never reached the board.
+  const presentState =
+    !explicitState && deviceKey && /\bwhy\s+(?:is|are)\b|\bstill\s+(?:on|off)\b/.test(text)
+      ? deviceStore.get(deviceKey)?.state
+      : undefined;
+  const stateHint = explicitState ?? presentState;
 
-  const build = (withState: boolean): string => {
+  const build = (withState: boolean, confirmedOnly: boolean): string => {
     const where: string[] = [];
-    const params: unknown[] = [];
-    if (deviceKey) {
-      where.push("device_key = ?");
-      params.push(deviceKey);
-    }
-    if (withState && stateHint) {
-      where.push("new_state = ?");
-      params.push(stateHint);
-    }
+    if (deviceKey) where.push("device_key = ?");
+    if (withState && stateHint) where.push("new_state = ?");
+    // OK or still PENDING (the ack may be milliseconds away); TIMEOUT/ERROR
+    // commands never changed the device.
+    if (confirmedOnly) where.push("execution_status IN ('OK', 'PENDING')");
     const sql = `SELECT action_id FROM device_actions ${
       where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""
     } ORDER BY requested_at DESC LIMIT 1`;
     return sql;
   };
+  const params = [...(deviceKey ? [deviceKey] : []), ...(stateHint ? [stateHint] : [])];
 
-  const first = await rows<{ action_id: number }>(build(true), [
-    ...(deviceKey ? [deviceKey] : []),
-    ...(stateHint ? [stateHint] : []),
-  ]);
+  // Prefer an action that reached the board; a TIMEOUT/offline command did
+  // not change anything, so it rarely explains the current state.
+  const confirmed = await rows<{ action_id: number }>(build(true, true), params);
+  if (confirmed[0]) return confirmed[0].action_id;
+  const first = await rows<{ action_id: number }>(build(true, false), params);
   if (first[0]) return first[0].action_id;
   // Relax the state filter (e.g. "why did the fan change?") and then the device.
-  const second = deviceKey ? await rows<{ action_id: number }>(build(false), [deviceKey]) : [];
+  const second = deviceKey ? await rows<{ action_id: number }>(build(false, false), [deviceKey]) : [];
   if (second[0]) return second[0].action_id;
   const third = await rows<{ action_id: number }>(
     `SELECT action_id FROM device_actions ORDER BY requested_at DESC LIMIT 1`,
@@ -508,7 +534,7 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
       const generated = result.data.answer.trim();
       // Grounding guardrail: reject generations that omit the causing rule or
       // invent one, and keep the deterministic grounded answer instead.
-      if (groundingViolation(generated, lookup.rule, lookup.evidence.action?.device)) {
+      if (groundingViolation(generated, lookup.rule, lookup.evidence.action?.device, lookup.evidence.action?.triggered_by)) {
         logger.warn(
           { rule: lookup.rule?.rule_name ?? null, answer: generated },
           "LLM explanation failed the grounding guardrail - using deterministic answer",
@@ -639,7 +665,7 @@ export async function explainQuestionStream(
 
   emit({ type: "phase", phase: "refining" });
   const generated = finaliseAnswer(completion);
-  if (generated.length >= 5 && !groundingViolation(generated, lookup.rule, lookup.evidence.action?.device)) {
+  if (generated.length >= 5 && !groundingViolation(generated, lookup.rule, lookup.evidence.action?.device, lookup.evidence.action?.triggered_by)) {
     writeExplanationCache(cacheKey, generated);
     emit({ type: "final", answer: generated, source: "llm", latency_ms: Date.now() - started, cached: false });
     return;

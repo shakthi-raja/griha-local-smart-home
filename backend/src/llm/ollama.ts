@@ -66,7 +66,7 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
     options: {
       temperature: options.temperature ?? 0,
       num_predict: options.numPredict ?? 384,
-      num_thread: 4,
+      num_thread: config.OLLAMA_NUM_THREAD,
       // The prompts in this project never exceed ~1.5k tokens; a smaller
       // context is faster to evaluate and uses less RAM.
       num_ctx: 2048,
@@ -171,7 +171,7 @@ export async function ollamaChatStream(
     options: {
       temperature: options.temperature ?? 0,
       num_predict: options.numPredict ?? 384,
-      num_thread: 4,
+      num_thread: config.OLLAMA_NUM_THREAD,
       num_ctx: 2048,
       num_batch: 512,
     },
