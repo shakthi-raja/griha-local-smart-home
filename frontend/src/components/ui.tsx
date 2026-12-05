@@ -255,11 +255,18 @@ export function Spinner({ className }: { className?: string }) {
 }
 
 /** State badge for device actions / execution statuses. */
-export function ExecutionBadge({ status }: { status: string }) {
-  if (status === "PENDING") return <Badge tone="straw">pending</Badge>;
-  if (status === "TIMEOUT") return <Badge tone="clay">timeout</Badge>;
-  if (status === "ERROR") return <Badge tone="clay">error</Badge>;
-  return <Badge tone="sage">ok</Badge>;
+export function ExecutionBadge({ status, errorCode }: { status: string; errorCode?: string | null }) {
+  if (status === "PENDING") return <Badge tone="straw">sent</Badge>;
+  if (status === "TIMEOUT") {
+    return errorCode === "DEVICE_OFFLINE" ? (
+      <Badge tone="neutral">board offline</Badge>
+    ) : (
+      <Badge tone="clay">not confirmed</Badge>
+    );
+  }
+  if (status === "ERROR") return <Badge tone="clay">failed</Badge>;
+  // OK (the only other terminal state) is the happy path.
+  return <Badge tone="sage">confirmed</Badge>;
 }
 
 /* ----------------------------------------------------------------- modal */

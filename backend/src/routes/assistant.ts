@@ -143,7 +143,12 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
   app.post("/assistant/warm", async () => {
     const started = Date.now();
     await prewarmLlm();
-    return { warmed: true, took_ms: Date.now() - started, model: config.OLLAMA_MODEL };
+    return {
+      warmed: true,
+      took_ms: Date.now() - started,
+      model: config.OLLAMA_FAST_MODEL,
+      explain_model: config.OLLAMA_EXPLAIN_MODEL,
+    };
   });
 
   app.get("/assistant/health", async () => {
@@ -151,7 +156,9 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
     return {
       enabled: config.LLM_ENABLED,
       mode: config.LLM_MODE,
-      model: config.OLLAMA_MODEL,
+      model: config.OLLAMA_FAST_MODEL,
+      quality_model: config.OLLAMA_MODEL,
+      explain_model: config.OLLAMA_EXPLAIN_MODEL,
       ...health,
     };
   });

@@ -52,7 +52,21 @@ const envSchema = z.object({
   INFLUX_RETENTION_DAYS: z.coerce.number().int().min(0).default(90),
 
   OLLAMA_URL: z.string().default("http://127.0.0.1:11434"),
+  /** Higher-quality model for explanations and rule parsing. */
   OLLAMA_MODEL: z.string().default("qwen2.5:3b-instruct"),
+  /**
+   * Small, fast model for interactive intent parsing and chat. On CPU-only
+   * hardware the 3B model generates ~4-6 tokens/s, which makes short replies
+   * feel broken; the 1.5B model is roughly 3x faster and is enough for the
+   * constrained intent schema.
+   */
+  OLLAMA_FAST_MODEL: z.string().default("qwen2.5:1.5b-instruct"),
+  /**
+   * Model used for grounded explanations. Defaults to the fast model: Ollama
+   * keeps one model loaded (OLLAMA_MAX_LOADED_MODELS=1), so sharing it avoids
+   * a multi-second model swap between a chat turn and an explanation.
+   */
+  OLLAMA_EXPLAIN_MODEL: z.string().default("qwen2.5:1.5b-instruct"),
   LLM_ENABLED: z
     .string()
     .default("false")
@@ -67,8 +81,13 @@ const envSchema = z.object({
   /**
    * Minimum LLM confidence for executing a command/scene/timer. Below this the
    * assistant asks a clarifying question instead of acting on a guess.
+   * 0 (default) disables the gate: the validated parser is trusted to act.
    */
-  LLM_MIN_ACTION_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.65),
+  LLM_MIN_ACTION_CONFIDENCE: z.coerce.number().min(0).max(1).default(0),
+  /** Hard deadline for one interactive intent call (fail fast to the parser). */
+  LLM_INTENT_TIMEOUT_MS: z.coerce.number().int().min(1000).default(12_000),
+  /** Hard deadline for one conversational reply. */
+  LLM_CHAT_TIMEOUT_MS: z.coerce.number().int().min(1000).default(12_000),
   STT_SCRIPT: z.string().default("scripts/stt.sh"),
   TTS_SCRIPT: z.string().default("scripts/tts.sh"),
   VOICE_TIMEOUT_MS: z.coerce.number().int().default(60_000),

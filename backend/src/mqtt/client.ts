@@ -3,7 +3,12 @@ import { createTopics } from "@smarthome/shared";
 import { config } from "../config";
 import { logger } from "../logger";
 
-export type MqttMessageHandler = (topic: string, raw: string) => void;
+/**
+ * `retained` is true when the broker replays a stored message on subscribe
+ * (e.g. right after a backend restart). It describes the past, not a board
+ * that is talking to us right now.
+ */
+export type MqttMessageHandler = (topic: string, raw: string, retained: boolean) => void;
 
 const topics = createTopics(config.ROOM);
 
@@ -40,9 +45,9 @@ export function startMqttClient(onMessage: MqttMessageHandler): void {
     logger.warn("MQTT offline");
   });
   client.on("error", (err) => logger.error({ err }, "MQTT error"));
-  client.on("message", (topic, payload) => {
+  client.on("message", (topic, payload, packet) => {
     try {
-      onMessage(topic, payload.toString());
+      onMessage(topic, payload.toString(), packet.retain === true);
     } catch (err) {
       logger.error({ err, topic }, "MQTT message handler threw");
     }

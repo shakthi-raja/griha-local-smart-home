@@ -54,6 +54,7 @@ const INTENT_LABEL: Record<IntentKind, string> = {
   QUERY_SENSOR: "Sensor reading",
   QUERY_HISTORY: "History",
   EXPLAIN_ACTION: "Explanation",
+  CHAT: "Chat",
   TIMED_EFFECT: "Timed effect",
   TIMED_ACTION: "Timer",
   MULTI_CONTROL: "Multi-device",
@@ -115,7 +116,7 @@ function actionsFromResults(raw: unknown): ActionDto[] | undefined {
       rule_name: null,
       requested_at: now,
       executed_at: null,
-      error_code: null,
+      error_code: typeof entry.error_code === "string" ? entry.error_code : null,
       reason: null,
     });
   }
@@ -621,7 +622,7 @@ export function AssistantView() {
                       {message.actions && message.actions.length > 0 ? (
                         <div className="mt-3 rounded-lg border border-line bg-panel px-3 py-2">
                           <p className="text-2xs font-semibold text-subtle">
-                            Executed {message.actions.length === 1 ? "command" : `${message.actions.length} commands`}
+                            {message.actions.length === 1 ? "Command" : "Commands"}
                           </p>
                           <ul className="mt-1.5 space-y-1.5">
                             {message.actions.map((action) => (
@@ -632,7 +633,7 @@ export function AssistantView() {
                                   <span className="text-muted">→ {action.new_state.toLowerCase()}</span>
                                 </span>
                                 <span className="ml-auto">
-                                  <ExecutionBadge status={action.execution_status} />
+                                  <ExecutionBadge status={action.execution_status} errorCode={action.error_code} />
                                 </span>
                               </li>
                             ))}
@@ -980,7 +981,7 @@ export function AssistantView() {
             <PanelHeader title="Private by construction" />
             <dl className="space-y-2.5 px-5 pb-4 pt-2 text-xs">
               {[
-                ["Model", "qwen2.5:3b · Ollama"],
+                ["Model", "qwen2.5:1.5b (fast) + 3b (deep) · Ollama"],
                 ["Network", "localhost only"],
                 ["Audio", "whisper.cpp · Piper"],
                 ["Cloud calls", "none"],

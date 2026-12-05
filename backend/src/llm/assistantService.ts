@@ -26,6 +26,8 @@ import { sensorStore } from "../services/sensorStore";
 import { getConversation, rememberConversation } from "../services/conversationService";
 import { recordAssistant, recordAssistantError, recordClarification } from "../services/metricsService";
 import { explainQuestion } from "./explainService";
+import { ollamaChat, shouldUseLlm } from "./ollama";
+import { CHAT_SYSTEM_PROMPT } from "./prompts";
 import { parseUserIntent, type ParsedIntent } from "./intent";
 import { describeRule, parseRuleText } from "./ruleParser";
 import { localTime, parseExplicitTimeRange, parsePeriodToRange } from "./timeUtils";
@@ -121,6 +123,102 @@ function roomStatus() {
     reply: sentences.join(" "),
     data: { sensors: latest, devices, active_effect: getActiveEffect() },
   };
+}
+
+/* -------------------------------------------------------------- conversation */
+
+/** Compact room facts for the conversational model (kept tiny for CPU speed). */
+function chatContextLine(): string {
+  const latest = sensorStore.toDto();
+  const parts: string[] = [];
+  if (latest.temperature !== null) parts.push(`temperature ${latest.temperature} C`);
+  if (latest.humidity !== null) parts.push(`humidity ${latest.humidity}%`);
+  if (latest.brightness !== null) parts.push(`raw brightness ${latest.brightness} ADC`);
+  if (latest.occupancy !== null) parts.push(latest.occupancy ? "room occupied" : "room empty");
+  const devices = deviceStore
+    .list()
+    .map((device) => `${friendly(device.device)} ${device.state.toLowerCase()}`)
+    .join(", ");
+  const effect = effectSummary();
+  return `${parts.length > 0 ? parts.join(", ") : "no sensor readings yet"}. Devices: ${devices}.${effect ? ` ${effect}` : ""}`;
+}
+
+/** Keep a conversational reply within one or two speakable sentences. */
+function sanitizeChatReply(raw: string): string | null {
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^\s*(?:assistant|griha)\s*:\s*/i, "")
+    .replace(/[*_#>`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^["'"]|["'"]$/g, "")
+    .trim();
+  if (cleaned.length === 0) return null;
+  return cleaned.length > 320 ? `${cleaned.slice(0, 317).trimEnd()}...` : cleaned;
+}
+
+function fallbackChatReply(): string {
+  const latest = sensorStore.toDto();
+  const on = deviceStore
+    .list()
+    .filter((device) => device.state === "ON")
+    .map((device) => friendly(device.device));
+  const temperature = latest.temperature !== null ? `${latest.temperature} °C` : "no temperature reading";
+  const lights = on.length > 0 ? `${on.join(" and ")} on` : "everything off";
+  return `I'm right here — it's ${temperature} and ${lights}. I can switch the lights or fan, read the sensors, set a timer, or explain a decision. What would you like?`;
+}
+
+/**
+ * Natural answer for greetings, small talk and anything that is not a home
+ * command. Uses the small fast model with a tight output budget; falls back to
+ * a contextual sentence when the model is down or too slow.
+ */
+async function generateChatReply(text: string, signal?: AbortSignal): Promise<string> {
+  const fallback = fallbackChatReply();
+  if (!shouldUseLlm()) return fallback;
+  try {
+    const result = await ollamaChat({
+      model: config.OLLAMA_FAST_MODEL,
+      system: CHAT_SYSTEM_PROMPT,
+      user: `ROOM CONTEXT: ${chatContextLine()}\n\nUSER: ${text}`,
+      json: false,
+      temperature: 0.4,
+      numPredict: 80,
+      timeoutMs: config.LLM_CHAT_TIMEOUT_MS,
+      signal,
+    });
+    return sanitizeChatReply(result.content) ?? fallback;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    logger.warn({ err }, "Chat model failed - using contextual fallback");
+    return fallback;
+  }
+}
+
+/**
+ * Build the spoken reply for a command from what actually happened. The boards
+ * can be offline or the MQTT link down; saying "turning it on" in that case is
+ * a lie, so the reply reports the real status instead.
+ */
+function commandOutcomeReply(
+  execution: CommandExecution,
+  requested: string,
+  state: DeviceState,
+): string {
+  const offline = execution.outcomes.filter((outcome) => outcome.error_code === "DEVICE_OFFLINE");
+  if (offline.length > 0) {
+    const labels = offline.map((outcome) => friendly(outcome.device));
+    const names =
+      labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}` : labels[0];
+    return `I couldn't reach the board for the ${names} — it's offline, so the command was not confirmed. I'll be ready to try again once it reconnects.`;
+  }
+  if (execution.outcomes.some((outcome) => outcome.error_code === "MQTT_OFFLINE")) {
+    return "I couldn't reach the MQTT broker, so the command wasn't sent.";
+  }
+  if (execution.deduped) {
+    return `${capitalize(requested)} is already ${state.toLowerCase()}.`;
+  }
+  return `Turning ${state === "ON" ? "on" : "off"} ${requested}.`;
 }
 
 /* ------------------------------------------------------------- command helper */
@@ -424,7 +522,12 @@ export async function handleAssistantUtterance(
     "TIMED_EFFECT",
     "SCENE",
   ]);
-  if (source === "llm" && parsed.confidence < config.LLM_MIN_ACTION_CONFIDENCE && COMMAND_INTENTS.has(parsed.intent)) {
+  if (
+    config.LLM_MIN_ACTION_CONFIDENCE > 0 &&
+    source === "llm" &&
+    parsed.confidence < config.LLM_MIN_ACTION_CONFIDENCE &&
+    COMMAND_INTENTS.has(parsed.intent)
+  ) {
     recordClarification();
     intent.reply =
       "I'm not completely sure I understood that. Could you say it again with the device and the action you want?";
@@ -467,9 +570,7 @@ export async function handleAssistantUtterance(
         const execution = await executeCommands([parsed.device], state, { intent: "DEVICE_CONTROL" });
         intent.device = isDeviceName(parsed.device) ? parsed.device : "all_lights";
         intent.state = state;
-        intent.reply = execution.deduped
-          ? `${capitalize(targetLabel(parsed.device))} is already ${state.toLowerCase()}.`
-          : `Turning ${state === "ON" ? "on" : "off"} ${targetLabel(parsed.device)}.`;
+        intent.reply = commandOutcomeReply(execution, friendly(parsed.device), state);
         intent.action = execution.actions[0] ?? null;
         intent.data = { results: execution.outcomes, parse_latency_ms: parseLatency };
         break;
@@ -494,7 +595,7 @@ export async function handleAssistantUtterance(
         const execution = await executeCommands(targets, state, { intent: "MULTI_CONTROL" });
         intent.state = state;
         intent.devices = targets.filter((device): device is DeviceName => isDeviceName(device));
-        intent.reply = `Turning ${state === "ON" ? "on" : "off"} ${targets.map(friendly).join(" and ")}.`;
+        intent.reply = commandOutcomeReply(execution, targets.map(friendly).join(" and "), state);
         intent.action = execution.actions[0] ?? null;
         intent.data = { results: execution.outcomes, actions: execution.actions, parse_latency_ms: parseLatency };
         break;
@@ -512,7 +613,10 @@ export async function handleAssistantUtterance(
         const execution = await executeCommands([target], state, { intent: "TOGGLE" });
         intent.device = isDeviceName(target) ? target : "all_lights";
         intent.state = state;
-        intent.reply = `Toggling ${targetLabel(target)} ${state === "ON" ? "on" : "off"}.`;
+        intent.reply = commandOutcomeReply(execution, friendly(target), state).replace(
+          /^Turning/,
+          "Toggling",
+        );
         intent.action = execution.actions[0] ?? null;
         intent.data = { results: execution.outcomes, parse_latency_ms: parseLatency };
         break;
@@ -536,7 +640,11 @@ export async function handleAssistantUtterance(
         });
         intent.effect = effect;
         intent.device = isDeviceName(target) ? target : "all_lights";
-        intent.reply = parsed.reply ?? `Setting a timer for ${targetLabel(target)}.`;
+        const targetOffline = deviceStore.get(target)?.online === false;
+        const timerNote = targetOffline
+          ? " The board is offline right now, so it may not confirm."
+          : "";
+        intent.reply = (parsed.reply ?? `Setting a timer for ${targetLabel(target)}.`) + timerNote;
         intent.data = { effect_id: effect.effect_id, parse_latency_ms: parseLatency };
         break;
       }
@@ -596,12 +704,17 @@ export async function handleAssistantUtterance(
         const execution = await executeCommands(["all_lights", "fan"], state, { intent: "SCENE", scene });
         intent.state = state;
         intent.devices = [...ALL_DEVICES];
-        intent.reply =
+        const base =
           scene === "all_on"
             ? "Turning everything on."
             : /good\s*night|night|bed|sleep/i.test(text)
               ? "Good night — turning everything off."
               : "Turning everything off.";
+        const sceneOffline = execution.outcomes.filter((outcome) => outcome.error_code === "DEVICE_OFFLINE");
+        intent.reply =
+          sceneOffline.length > 0
+            ? `${base.slice(0, -1)} (the board is offline, so it may not confirm).`
+            : base;
         intent.action = execution.actions[0] ?? null;
         intent.data = { scene, results: execution.outcomes, parse_latency_ms: parseLatency };
         break;
@@ -663,12 +776,30 @@ export async function handleAssistantUtterance(
         break;
       }
 
-      case "UNKNOWN":
-      default:
+      case "CHAT": {
+        // Simple social talk is answered instantly by the deterministic parser;
+        // everything else gets a short natural reply from the fast model.
         intent.reply =
-          parsed.reply ??
-          "I can switch or toggle devices, read sensors and room status, run timers, blink lights, create automations and explain decisions. Try asking again in a slightly different way.";
+          source === "fast" && parsed.reply ? parsed.reply : await generateChatReply(text, signal);
+        intent.data = { chat: true, deterministic: source === "fast" };
         break;
+      }
+
+      case "UNKNOWN":
+      default: {
+        // A security refusal reaches this branch through the fast path with a
+        // ready reply and must stay UNKNOWN (it is a refusal, not small talk).
+        const isSecurityRefusal = source === "fast" && Boolean(parsed.reply);
+        intent.reply = isSecurityRefusal ? (parsed.reply ?? "") : await generateChatReply(text, signal);
+        if (!isSecurityRefusal) {
+          // A natural conversational answer is a chat, not an "unknown" result:
+          // label it correctly so the UI does not show 0% confidence.
+          intent.intent = "CHAT";
+          if (intent.confidence < 0.6) intent.confidence = 0.6;
+        }
+        intent.data = { chat: !isSecurityRefusal };
+        break;
+      }
     }
   } catch (err) {
     // Cancellation is expected control flow: let the route stop quietly
@@ -683,7 +814,7 @@ export async function handleAssistantUtterance(
     );
   }
 
-  const rememberable = !["UNKNOWN", "HELP", "CANCEL_EFFECT"].includes(parsed.intent);
+  const rememberable = !["UNKNOWN", "HELP", "CANCEL_EFFECT", "CHAT"].includes(parsed.intent);
   if (rememberable) {
     rememberTargets(sessionId, parsed.intent, text, rememberedTargets());
   }

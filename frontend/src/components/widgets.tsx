@@ -229,6 +229,8 @@ export interface ActivityItem {
   kind: ActivityKind;
   tone: Tone;
   status?: string;
+  /** Machine-readable failure code, e.g. "DEVICE_OFFLINE" for an offline board. */
+  errorCode?: string | null;
 }
 
 const ACTIVITY_ICONS: Record<ActivityKind, IconComponent> = {
@@ -260,6 +262,7 @@ export function buildActivity(actions: ActionDto[], events: EventDto[], deviceNa
     kind: action.rule_name ? "automation" : "action",
     tone: action.execution_status === "TIMEOUT" || action.execution_status === "ERROR" ? "clay" : action.rule_name ? "sage" : "lamp",
     status: action.execution_status,
+    errorCode: action.error_code,
   }));
 
   // Command/ack/automation events duplicate the action rows above; the feed
@@ -302,9 +305,17 @@ export function buildActivity(actions: ActionDto[], events: EventDto[], deviceNa
                 : "neutral",
   }));
 
-  return [...actionItems, ...eventItems]
-    .sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime())
-    .slice(0, 8);
+  // The REST snapshot, the live `action` delta and the optimistic command
+  // result can briefly describe the same row (and reconnects can replay an
+  // older snapshot), so de-duplicate by feed id before capping the list.
+  const feed = [...actionItems, ...eventItems].sort(
+    (a, b) => new Date(b.time).getTime() - new Date(a.time).getTime(),
+  );
+  const byId = new Map<string, ActivityItem>();
+  for (const item of feed) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  return [...byId.values()].slice(0, 8);
 }
 
 export function ActivityFeed({ items, loading }: { items: ActivityItem[]; loading: boolean }) {
@@ -353,7 +364,7 @@ export function ActivityFeed({ items, loading }: { items: ActivityItem[]; loadin
               <p className="text-xs leading-5 text-fg">{item.title}</p>
               <p className="text-2xs text-subtle">
                 {item.detail}
-                {item.status === "TIMEOUT" ? " · timed out" : ""}
+                {item.status === "TIMEOUT" ? (item.errorCode === "DEVICE_OFFLINE" ? " · board offline" : " · not confirmed") : ""}
               </p>
             </div>
             <RelativeTime iso={item.time} className="num shrink-0 pt-0.5 text-2xs text-subtle" />

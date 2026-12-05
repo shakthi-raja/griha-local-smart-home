@@ -687,7 +687,7 @@ export function ExplainView() {
                             {item.new_state.toLowerCase()}
                           </span>
                           <span className="shrink-0">
-                            <ExecutionBadge status={item.execution_status} />
+                            <ExecutionBadge status={item.execution_status} errorCode={item.error_code} />
                           </span>
                         </div>
                         <div className="mt-1 flex items-center justify-between gap-2 pl-3.5 text-2xs text-subtle">
@@ -779,7 +779,7 @@ export function ExplainView() {
                     </span>
                     <span className="text-subtle">
                       Status <span className="ml-1">
-                        <ExecutionBadge status={action.execution_status} />
+                        <ExecutionBadge status={action.execution_status} errorCode={action.error_code} />
                       </span>
                     </span>
                     <span className="text-subtle">

@@ -46,8 +46,20 @@ function upsertAction(previous: ActionDto[] | undefined, action: ActionDto): Act
       ? item.action_id === action.action_id
       : item.command_id === action.command_id && item.device === action.device,
   );
-  const next =
-    index === -1 ? [action, ...list] : list.map((item, position) => (position === index ? action : item));
+  let next: ActionDto[];
+  if (index === -1) {
+    next = [action, ...list];
+  } else {
+    const existing = list[index];
+    // The command POST reply is a thinner copy of the live `action` frame (it
+    // does not carry `error_code`). Keep the detail the SSE delta already
+    // learned instead of downgrading the row to "error code unknown".
+    const merged: ActionDto =
+      existing && action.error_code === null
+        ? { ...existing, ...action, error_code: existing.error_code }
+        : action;
+    next = list.map((item, position) => (position === index ? merged : item));
+  }
   return next.slice(0, ACTION_LIMIT);
 }
 
@@ -134,7 +146,11 @@ export function DashboardView() {
       );
       try {
         const result = await api.sendCommand(target.device, next, "manual");
-        setActions((previous) => (previous ? [result.data, ...previous].slice(0, 12) : previous));
+        // The SSE `action` delta for this command usually lands before the
+        // request resolves; upsert by action id so the REST reply patches that
+        // row instead of adding a second copy (which produced duplicate
+        // `action-<id>` feed keys).
+        setActions((previous) => upsertAction(previous, result.data));
         showToast(`${target.name} switched ${next === "ON" ? "on" : "off"}`, "success");
       } finally {
         setPending((previous) => previous.filter((device) => device !== target.device));

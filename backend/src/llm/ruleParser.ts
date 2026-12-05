@@ -93,6 +93,7 @@ export async function parseRuleText(text: string): Promise<RuleParseResult> {
 
   try {
     const result = await ollamaJson({
+      model: config.OLLAMA_MODEL,
       system: RULE_SYSTEM_PROMPT,
       user: text,
       schema: ruleSchema,

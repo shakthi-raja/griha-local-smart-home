@@ -229,11 +229,22 @@ async function handleGesture(payload: Record<string, unknown>): Promise<void> {
   });
 }
 
-async function handleDeviceState(payload: Record<string, unknown>): Promise<void> {
+async function handleDeviceState(payload: Record<string, unknown>, retained = false): Promise<void> {
   const device = asString(payload.device);
   const state = payload.state;
   if (!isDeviceName(device) || !isDeviceState(state)) {
     logger.warn({ payload }, "Invalid device state message ignored");
+    return;
+  }
+  if (retained) {
+    // Broker replay of the last reported state (on subscribe after a restart).
+    // Keep the state, but it is no proof the board is alive: do not mark it
+    // online, refresh last_seen, log a transition or create an override.
+    const { changed } = deviceStore.applyState(device, state);
+    if (changed) {
+      const dto = deviceStore.toDto(device);
+      if (dto) publishDevices([dto]);
+    }
     return;
   }
   const commandId = asString(payload.command_id);
@@ -336,7 +347,7 @@ async function handleAck(payload: Record<string, unknown>): Promise<void> {
 }
 
 // ---------------------------------------------------------------- dispatch
-export function handleMqttMessage(topic: string, raw: string): void {
+export function handleMqttMessage(topic: string, raw: string, retained = false): void {
   const parsed = parseTopic(topic, config.ROOM);
   if (parsed.kind === "unknown") {
     logger.debug({ topic }, "Ignoring unknown MQTT topic");
@@ -362,7 +373,7 @@ export function handleMqttMessage(topic: string, raw: string): void {
       else run("gesture", handleGesture(payload));
       break;
     case "deviceState":
-      run("deviceState", handleDeviceState(payload));
+      run("deviceState", handleDeviceState(payload, retained));
       break;
     case "deviceAck":
       run("deviceAck", handleAck(payload));

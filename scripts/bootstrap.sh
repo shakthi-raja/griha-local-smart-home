@@ -72,12 +72,18 @@ NEXT_PUBLIC_API_URL=
 # ---- Ollama (local LLM) ----
 OLLAMA_PORT=11434
 OLLAMA_MODEL=qwen2.5:3b-instruct
+OLLAMA_FAST_MODEL=qwen2.5:1.5b-instruct
+OLLAMA_EXPLAIN_MODEL=qwen2.5:1.5b-instruct
 OLLAMA_URL=http://127.0.0.1:11434
 LLM_ENABLED=true
 # auto = LLM with deterministic fallback, llm = LLM only, fallback = no LLM
 LLM_MODE=auto
 # true = instant deterministic answers for simple commands/queries; LLM for rules/explanations
 LLM_FAST_PATH=true
+# 0 disables the confidence gate (trust the parser)
+LLM_MIN_ACTION_CONFIDENCE=0
+LLM_INTENT_TIMEOUT_MS=12000
+LLM_CHAT_TIMEOUT_MS=12000
 EOF
   chmod 600 .env
 fi

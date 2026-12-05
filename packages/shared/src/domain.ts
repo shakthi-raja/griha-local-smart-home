@@ -175,6 +175,8 @@ export interface CommandResponseDto {
     command_id?: string;
     state?: DeviceState;
     status?: ExecutionStatus;
+    /** Machine-readable failure reason, e.g. DEVICE_OFFLINE. */
+    error_code?: string | null;
   }>;
 }
 
@@ -223,6 +225,7 @@ export type IntentKind =
   | "QUERY_SENSOR"
   | "QUERY_HISTORY"
   | "EXPLAIN_ACTION"
+  | "CHAT"
   | "UNKNOWN";
 
 export interface AssistantIntentDto {

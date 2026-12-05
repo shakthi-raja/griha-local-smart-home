@@ -52,7 +52,7 @@ if [[ -z "$external_frontend" ]]; then
 else
   bad "frontend references external URLs:"; echo "$external_frontend" | head -5
 fi
-info "LLM:     ${OLLAMA_URL:-(container)} model ${OLLAMA_MODEL:-qwen2.5:3b-instruct}"
+info "LLM:     ${OLLAMA_URL:-(container)} fast=${OLLAMA_FAST_MODEL:-qwen2.5:1.5b-instruct} quality=${OLLAMA_MODEL:-qwen2.5:3b-instruct}"
 info "STT/TTS: local whisper.cpp + Piper (scripts/stt.sh, scripts/tts.sh)"
 echo
 
@@ -68,13 +68,23 @@ if docker image inspect ollama/ollama:latest >/dev/null 2>&1; then
 else
   bad "Ollama image is missing"
 fi
-if docker exec sh-ollama ollama list 2>/dev/null | grep -q "${OLLAMA_MODEL:-qwen2.5:3b-instruct}"; then
-  ok "LLM model ${OLLAMA_MODEL:-qwen2.5:3b-instruct} is present in the local Ollama volume"
+models_json=$(curl -sf --max-time 3 "${OLLAMA_URL:-http://127.0.0.1:11434}/api/tags" 2>/dev/null \
+  || docker exec sh-ollama ollama list 2>/dev/null || true)
+missing_models=""
+for model in "${OLLAMA_FAST_MODEL:-qwen2.5:1.5b-instruct}" "${OLLAMA_MODEL:-qwen2.5:3b-instruct}"; do
+  case "$models_json" in
+    *"$model"*) ;;
+    *) missing_models="$missing_models $model" ;;
+  esac
+done
+if [[ -z "$missing_models" ]]; then
+  ok "LLM models present locally (fast + quality)"
 else
-  bad "LLM model is not available locally"
+  bad "LLM model(s) missing locally:${missing_models}"
 fi
-[[ -f llm/models/ggml-base.en.bin ]] && ok "whisper.cpp model is local ($(du -h llm/models/ggml-base.en.bin | cut -f1))" \
-  || bad "whisper.cpp model missing (llm/models/ggml-base.en.bin)"
+whisper_model="${WHISPER_MODEL:-llm/models/ggml-base.en.bin}"
+[[ -f "$whisper_model" ]] && ok "whisper.cpp model is local ($(du -h "$whisper_model" | cut -f1))" \
+  || bad "whisper.cpp model missing ($whisper_model)"
 [[ -x llm/piper/piper ]] && ok "Piper binary is local" || bad "Piper binary missing"
 if ls llm/voices/*.onnx >/dev/null 2>&1; then
   ok "Piper voice(s) are local ($(ls llm/voices/*.onnx | wc -l) voice(s))"

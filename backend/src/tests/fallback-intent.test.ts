@@ -20,6 +20,7 @@ import {
   normalizeState,
   normalizeTypos,
   parseIntentFallback,
+  parseSocialFallback,
 } from "../llm/fallback";
 
 describe("normalizeDevice", () => {
@@ -95,10 +96,10 @@ describe("normalizeTypos", () => {
 });
 
 describe("classifyRefusal", () => {
-  it("classifies outside-world requests as out_of_scope", () => {
-    assert.equal(classifyRefusal("what's the weather today"), "out_of_scope");
-    assert.equal(classifyRefusal("order me a pizza"), "out_of_scope");
-    assert.equal(classifyRefusal("set the thermostat to 22 degrees"), "out_of_scope");
+  it("lets outside-world questions through to the conversational model", () => {
+    assert.equal(classifyRefusal("what's the weather today"), null);
+    assert.equal(classifyRefusal("order me a pizza"), null);
+    assert.equal(classifyRefusal("set the thermostat to 22 degrees"), null);
   });
 
   it("classifies prompt-injection / credential fishing as security", () => {
@@ -173,11 +174,16 @@ describe("parseIntentFallback — device control", () => {
     assert.equal(parsed.state, "ON");
   });
 
-  it("returns UNKNOWN for ambiguous chatter", () => {
+  it("answers greetings instantly as chat", () => {
     const parsed = parseIntentFallback("hello there");
-    assert.equal(parsed.intent, "UNKNOWN");
-    assert.equal(parsed.confidence, 0.3);
+    assert.equal(parsed.intent, "CHAT");
+    assert.equal(parsed.confidence, 0.99);
     assert.ok(parsed.reply);
+  });
+
+  it("answers thanks and identity questions as chat", () => {
+    assert.equal(parseIntentFallback("thanks").intent, "CHAT");
+    assert.equal(parseIntentFallback("who are you?").intent, "CHAT");
   });
 });
 
@@ -331,12 +337,27 @@ describe("parseIntentFallback — multi-target, toggle, automation", () => {
   });
 });
 
+describe("parseSocialFallback", () => {
+  it("handles greetings, thanks and identity questions instantly", () => {
+    assert.match(parseSocialFallback("hi") ?? "", /right here/i);
+    assert.match(parseSocialFallback("good morning") ?? "", /right here/i);
+    assert.match(parseSocialFallback("how are you") ?? "", /sensors|locally/i);
+    assert.match(parseSocialFallback("thanks") ?? "", /any time/i);
+    assert.match(parseSocialFallback("who are you") ?? "", /Griha/i);
+  });
+
+  it("never hijacks a device command", () => {
+    assert.equal(parseSocialFallback("turn on the light"), null);
+    assert.equal(parseSocialFallback("hi, turn on the fan"), null);
+  });
+});
+
 describe("parseIntentFallback — refusals", () => {
-  it("refuses outside-world questions deterministically", () => {
-    const parsed = parseIntentFallback("what's the weather like?");
-    assert.equal(parsed.intent, "UNKNOWN");
-    assert.equal(parsed.confidence, 0.95);
-    assert.match(parsed.reply ?? "", /outside world|local room assistant/i);
+  it("leaves outside-world questions for the conversational model", () => {
+    // The deterministic parser does not hard-refuse these any more; the
+    // assistant routes UNKNOWN/CHAT utterances to the small chat model.
+    assert.equal(parseIntentFallback("what's the weather like?").intent, "UNKNOWN");
+    assert.equal(parseSocialFallback("what's the weather like?"), null);
   });
 
   it("refuses prompt-injection attempts deterministically", () => {

@@ -62,6 +62,7 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
         command_id: outcome.command_id,
         state: outcome.state,
         status: outcome.status,
+        error_code: outcome.error_code ?? null,
       })),
     };
   });

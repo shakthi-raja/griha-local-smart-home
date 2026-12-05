@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { config } from "../config";
-import { EXPLAIN_SYSTEM_PROMPT } from "./prompts";
+import { CHAT_SYSTEM_PROMPT, EXPLAIN_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT } from "./prompts";
 import { logger } from "../logger";
 
 /**
@@ -37,6 +37,8 @@ interface ChatResponse {
 export interface ChatOptions {
   system: string;
   user: string;
+  /** Model override (the fast model is used for interactive intent/chat). */
+  model?: string;
   json?: boolean;
   /** JSON Schema for Ollama structured outputs (grammar-constrained decoding). */
   formatSchema?: unknown;
@@ -53,7 +55,7 @@ export interface ChatOptions {
 
 export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult> {
   const body = {
-    model: config.OLLAMA_MODEL,
+    model: options.model ?? config.OLLAMA_MODEL,
     messages: [
       { role: "system", content: options.system },
       { role: "user", content: options.user },
@@ -113,7 +115,7 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
   const content = data.message?.content ?? "";
   const latencyMs = Date.now() - started;
   logger.debug(
-    { model: config.OLLAMA_MODEL, latencyMs, evalCount: data.eval_count, evalMs: (data.eval_duration ?? 0) / 1e6 },
+    { model: body.model, latencyMs, evalCount: data.eval_count, evalMs: (data.eval_duration ?? 0) / 1e6 },
     "LLM call finished",
   );
   return {
@@ -126,6 +128,8 @@ export async function ollamaChat(options: ChatOptions): Promise<OllamaChatResult
 
 export interface ChatStreamOptions {
   system: string;
+  /** Model override; defaults to the configured quality model. */
+  model?: string;
   user: string;
   temperature?: number;
   numPredict?: number;
@@ -157,7 +161,7 @@ export async function ollamaChatStream(
   onToken?: OllamaTokenHandler,
 ): Promise<OllamaChatResult> {
   const body = {
-    model: config.OLLAMA_MODEL,
+    model: options.model ?? config.OLLAMA_MODEL,
     messages: [
       { role: "system", content: options.system },
       { role: "user", content: options.user },
@@ -264,7 +268,7 @@ export async function ollamaChatStream(
 
   const latencyMs = Date.now() - started;
   logger.debug(
-    { model: config.OLLAMA_MODEL, latencyMs, evalCount, evalMs, chars: content.length },
+    { model: body.model, latencyMs, evalCount, evalMs, chars: content.length },
     "LLM streaming call finished",
   );
   return { content, latencyMs, evalCount, evalMs };
@@ -301,6 +305,7 @@ export function extractJson(text: string): unknown | null {
 export async function ollamaJson<T>(options: {
   system: string;
   user: string;
+  model?: string;
   schema: z.ZodType<T>;
   numPredict?: number;
   timeoutMs?: number;
@@ -327,6 +332,7 @@ export async function ollamaJson<T>(options: {
     const result = await ollamaChat({
       system: options.system,
       user,
+      model: options.model,
       json: true,
       formatSchema,
       numPredict: options.numPredict,
@@ -377,13 +383,16 @@ export async function llmHealth(force = false): Promise<OllamaHealth> {
     } else {
       const data = (await response.json()) as { models?: Array<{ name?: string }> };
       const models = (data.models ?? []).map((model) => model.name ?? "").filter(Boolean);
-      const hasModel = models.includes(config.OLLAMA_MODEL);
+      const missing = [config.OLLAMA_FAST_MODEL, config.OLLAMA_MODEL].filter(
+        (model) => !models.includes(model),
+      );
       value = {
-        ok: hasModel,
+        ok: missing.length === 0,
         models,
-        detail: hasModel
-          ? `${config.OLLAMA_MODEL} ready`
-          : `model ${config.OLLAMA_MODEL} not pulled (available: ${models.join(", ") || "none"})`,
+        detail:
+          missing.length === 0
+            ? `${config.OLLAMA_FAST_MODEL} (fast) and ${config.OLLAMA_MODEL} (quality) ready`
+            : `model(s) ${missing.join(", ")} not pulled (available: ${models.join(", ") || "none"})`,
       };
     }
   } catch (err) {
@@ -393,15 +402,44 @@ export async function llmHealth(force = false): Promise<OllamaHealth> {
   return value;
 }
 
-/** Load the model into RAM so the first real request is fast. */
+/** Load the models into RAM so the first real request is fast. */
 export async function prewarmLlm(): Promise<void> {
   if (!config.LLM_ENABLED || config.LLM_MODE === "fallback") return;
+  const started = Date.now();
+  // Warm the fast model with both interactive prompts (intent + chat). The
+  // prompts are byte-identical between calls, so Ollama can reuse the KV cache
+  // for the prefix and the first real request only evaluates the user turn.
   try {
-    const started = Date.now();
-    // Simple intents use the deterministic fast path, so the LLM is mostly
-    // used for explanations/rules. Pre-warm the explanation system prompt so
-    // the first "why..." question only has to evaluate its facts.
     await ollamaChat({
+      model: config.OLLAMA_FAST_MODEL,
+      system: INTENT_SYSTEM_PROMPT,
+      user: "turn on the desk lamp",
+      json: true,
+      numPredict: 12,
+      timeoutMs: 180_000,
+    });
+    await ollamaChat({
+      model: config.OLLAMA_FAST_MODEL,
+      system: CHAT_SYSTEM_PROMPT,
+      user: "hi",
+      json: false,
+      numPredict: 12,
+      timeoutMs: 180_000,
+    });
+    logger.info(
+      { model: config.OLLAMA_FAST_MODEL, tookMs: Date.now() - started },
+      "Fast local LLM pre-warmed (intent + chat prompts cached)",
+    );
+  } catch (err) {
+    logger.warn({ err }, "Could not pre-warm the fast local LLM");
+  }
+
+  // The quality model is only needed for explanations/rules; warm its prompt
+  // as well so the first "why..." question does not pay the prompt-eval cost.
+  try {
+    const explainStarted = Date.now();
+    await ollamaChat({
+      model: config.OLLAMA_EXPLAIN_MODEL,
       system: EXPLAIN_SYSTEM_PROMPT,
       user: "QUESTION: Why did the light turn on?\n\nFACTS:\n- Action #1: light1 changed OFF to ON at 20:30 because the automation rule matched.",
       json: true,
@@ -409,12 +447,18 @@ export async function prewarmLlm(): Promise<void> {
       timeoutMs: 180_000,
     });
     logger.info(
-      { model: config.OLLAMA_MODEL, tookMs: Date.now() - started },
-      "Local LLM pre-warmed (model loaded, KV cache ready)",
+      { model: config.OLLAMA_EXPLAIN_MODEL, tookMs: Date.now() - explainStarted },
+      "Explanation model pre-warmed",
     );
-    cachedHealth = { at: Date.now(), value: { ok: true, detail: `${config.OLLAMA_MODEL} ready` } };
+    cachedHealth = {
+      at: Date.now(),
+      value: {
+        ok: true,
+        detail: `${config.OLLAMA_FAST_MODEL} (fast) and ${config.OLLAMA_MODEL} (quality) ready`,
+      },
+    };
   } catch (err) {
-    logger.warn({ err }, "Could not pre-warm the local LLM - fallback parser will be used");
+    logger.warn({ err }, "Could not pre-warm the explanation model - deterministic explanations will be used");
   }
 }
 

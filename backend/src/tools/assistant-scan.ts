@@ -214,6 +214,7 @@ async function main(): Promise<void> {
   const newestAfter = afterVague.body.items?.[0]?.action_id ?? 0;
   const clarified =
     response.intent === "UNKNOWN" ||
+    response.intent === "CHAT" ||
     /not completely sure|could you say|which device|what do you mean|clarif/i.test(response.reply);
   if (clarified && newestAfter <= newestBefore) {
     ok(`vague request clarified instead of executed (${response.intent}, ${response.source})`);

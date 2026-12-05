@@ -52,6 +52,8 @@ export interface CommandOutcome {
   command_id?: string;
   state: DeviceState;
   status?: ExecutionStatus;
+  /** DEVICE_OFFLINE / MQTT_OFFLINE / ACK_TIMEOUT / DEVICE_ERROR when known. */
+  error_code?: string | null;
 }
 
 /** Resolve a single device or a device group into the list of devices. */
@@ -97,8 +99,11 @@ export async function sendCommand(options: SendCommandOptions): Promise<{
       continue;
     }
 
-    if (entry.state === options.state) {
+    if (entry.state === options.state && entry.online) {
       // Already in the requested state: do not spam the ESP32 with a no-op.
+      // Only trusted while the board is online - an offline board's last
+      // known state is stale, so the command is attempted (and reported as
+      // "board offline") instead of claiming the device is already in state.
       outcomes.push({ device, deduped: true, state: options.state });
       continue;
     }
@@ -160,11 +165,40 @@ export async function sendCommand(options: SendCommandOptions): Promise<{
         command_id: commandId,
         state: options.state,
         status: "ERROR",
+        error_code: "MQTT_OFFLINE",
       });
       continue;
     }
 
     sentTo.push(device);
+
+    // A board that has been offline for a while will not receive this publish
+    // (the command topic is not retained), so waiting three seconds just to
+    // show a red "timeout" is bad UX. Mark it immediately as not confirmed,
+    // with an explicit reason the assistant and dashboard can explain.
+    const lastSeenMs = entry.lastSeenAt ? Date.now() - entry.lastSeenAt.getTime() : Number.POSITIVE_INFINITY;
+    const boardOffline = !entry.online && lastSeenMs > 10_000;
+    if (boardOffline) {
+      await exec(
+        `UPDATE device_actions
+            SET execution_status = 'TIMEOUT', error_code = 'DEVICE_OFFLINE', completed_at = NOW(3)
+          WHERE action_id = ? AND execution_status = 'PENDING'`,
+        [actionId],
+      );
+      await publishActionEvent(actionId);
+      outcomes.push({
+        device,
+        deduped: false,
+        action_id: actionId,
+        command_id: commandId,
+        state: options.state,
+        status: "TIMEOUT",
+        error_code: "DEVICE_OFFLINE",
+      });
+      logger.info({ device, actionId }, "Command not delivered: board offline");
+      continue;
+    }
+
     outcomes.push({
       device,
       deduped: false,

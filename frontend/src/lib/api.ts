@@ -156,7 +156,7 @@ function normalizeCommandResponse(
       rule_name: null,
       requested_at: new Date().toISOString(),
       executed_at: null,
-      error_code: null,
+      error_code: first?.error_code ?? null,
       reason: first?.deduped ? "Already in the requested state — command deduplicated." : "Manual command accepted.",
     };
   }

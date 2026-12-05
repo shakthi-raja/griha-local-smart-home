@@ -198,8 +198,25 @@ function factsPrompt(question: string, facts: string[]): string {
  * paraphrase or hallucinate a rule, so those generations are rejected and the
  * deterministic grounded answer is kept.
  */
-function groundingViolation(generated: string, rule: AutomationRuleDto | null): boolean {
+function groundingViolation(
+  generated: string,
+  rule: AutomationRuleDto | null,
+  device?: string | null,
+): boolean {
   const lower = generated.toLowerCase();
+  // The answer must name the device it is about: "The light turned off due to
+  // manual action" is grounded but useless to the user. Device keys and the
+  // friendly fixture names are both accepted.
+  if (device) {
+    const deviceLabels: Record<string, string[]> = {
+      light1: ["light1", "light 1", "ceiling"],
+      light2: ["light2", "light 2", "desk lamp", "lamp"],
+      light3: ["light3", "light 3", "ambient"],
+      fan: ["fan"],
+    };
+    const accepted = deviceLabels[device] ?? [device];
+    if (!accepted.some((label) => lower.includes(label))) return true;
+  }
   if (rule) return !lower.includes(rule.rule_name.toLowerCase());
   const mentionsLoadedRule = automationEngine
     .listLoadedRules()
@@ -480,17 +497,18 @@ export async function explainQuestion(options: ExplainOptions): Promise<ExplainO
   if (shouldUseLlm()) {
     try {
       const result = await ollamaJson({
+        model: config.OLLAMA_EXPLAIN_MODEL,
         system: EXPLAIN_SYSTEM_PROMPT,
         user: factsPrompt(lookup.question, lookup.facts),
         schema: explanationSchema,
         numPredict: 60,
-        timeoutMs: 25_000,
+        timeoutMs: 18_000,
         signal: options.signal,
       });
       const generated = result.data.answer.trim();
       // Grounding guardrail: reject generations that omit the causing rule or
       // invent one, and keep the deterministic grounded answer instead.
-      if (groundingViolation(generated, lookup.rule)) {
+      if (groundingViolation(generated, lookup.rule, lookup.evidence.action?.device)) {
         logger.warn(
           { rule: lookup.rule?.rule_name ?? null, answer: generated },
           "LLM explanation failed the grounding guardrail - using deterministic answer",
@@ -589,6 +607,7 @@ export async function explainQuestionStream(
   try {
     const result = await ollamaChatStream(
       {
+        model: config.OLLAMA_EXPLAIN_MODEL,
         system: STREAM_EXPLAIN_SYSTEM_PROMPT,
         user: factsPrompt(lookup.question, lookup.facts),
         temperature: 0,
@@ -620,7 +639,7 @@ export async function explainQuestionStream(
 
   emit({ type: "phase", phase: "refining" });
   const generated = finaliseAnswer(completion);
-  if (generated.length >= 5 && !groundingViolation(generated, lookup.rule)) {
+  if (generated.length >= 5 && !groundingViolation(generated, lookup.rule, lookup.evidence.action?.device)) {
     writeExplanationCache(cacheKey, generated);
     emit({ type: "final", answer: generated, source: "llm", latency_ms: Date.now() - started, cached: false });
     return;

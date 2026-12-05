@@ -200,7 +200,7 @@ export function mockHealth(): HealthDto {
       mysql: { ok: true },
       influxdb: { ok: true },
       mqtt: { ok: true, detail: "12 clients" },
-      llm: { ok: true, detail: "qwen2.5:3b · local" },
+      llm: { ok: true, detail: "qwen2.5:1.5b · local" },
     },
     version: "0.1.0-demo",
   };

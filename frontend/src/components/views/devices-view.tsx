@@ -180,7 +180,12 @@ export function DevicesView() {
 
   const pushActions = useCallback(
     (results: ActionDto[]) => {
-      setActions((previous) => (previous ? [...results, ...previous].slice(0, 30) : previous));
+      // The live `action` delta carries the same ids, so upsert each result
+      // instead of blindly prepending — duplicated action ids rendered as
+      // duplicate rows (and duplicate keys in feeds built from them).
+      setActions((previous) =>
+        results.reduceRight<ActionDto[]>((list, action) => upsertAction(list, action), previous ?? []),
+      );
     },
     [setActions],
   );
@@ -228,7 +233,7 @@ export function DevicesView() {
     <div className="animate-fade-up">
       <PageHeader
         title="Devices"
-        lead="Three lights and a ceiling fan on the local MQTT broker. Commands are published by the server and acknowledged by the ESP32 — the UI shows a real pending state until that acknowledgement arrives."
+        lead="Three lights and a ceiling fan on the local MQTT broker. Commands are published by the server and acknowledged by the ESP32 — each command is marked “sent” until the board confirms it."
       >
         <LiveIndicator status={live.status} />
       </PageHeader>
@@ -421,8 +426,8 @@ export function DevicesView() {
 
       <p className="mt-5 flex items-center gap-2 text-2xs text-subtle">
         <Power className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-        A switch click sends one command. If the board does not acknowledge within 5 seconds, the action is marked
-        as timed out instead of pretending it worked.
+        A switch click sends one command. If the board does not acknowledge within a few seconds, the command is
+        marked “not confirmed” instead of pretending it worked.
       </p>
     </div>
   );

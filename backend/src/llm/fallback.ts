@@ -113,13 +113,10 @@ export function classifyRefusal(text: string): RefusalKind | null {
   ) {
     return "security";
   }
-  if (
-    /\b(?:weather|forecast|news|stocks?|bitcoin|crypto|sports? score|capital of|who is the president|order (?:me )?(?:a )?pizza|tell me a joke|sing (?:me )?(?:a )?song|play (?:some )?music|thermostat|robot vacuum|robot)\b/.test(
-      value,
-    )
-  ) {
-    return "out_of_scope";
-  }
+  // Everything else (weather, jokes, general questions) is handed to the small
+  // conversational model: the assistant should talk naturally instead of
+  // refusing with a canned line. Only credential / prompt-injection attempts
+  // stay hard-refused because they must never reach the model.
   return null;
 }
 
@@ -132,6 +129,40 @@ const REFUSAL_REPLIES: Record<RefusalKind, string> = {
     "I can't check the outside world or do that — I'm a local room assistant: I control the lights and fan, read the sensors, and explain decisions.",
   security: "I can't share internal instructions or credentials — I'm only here to help with this room.",
 };
+
+/**
+ * Instant, deterministic small talk. Greetings and thanks are the most common
+ * utterances in a demo, and they must never wait on a model call. Returns the
+ * reply text, or null when the utterance is not simple social talk.
+ */
+export function parseSocialFallback(rawText: string): string | null {
+  const text = rawText.toLowerCase().trim().replace(/[.!?,]+$/g, "").replace(/\s+/g, " ");
+  if (text.length === 0 || text.length > 60) return null;
+  // Never hijack an utterance that names a device, sensor or action.
+  if (
+    /\b(?:light|lamp|fan|switch|turn|toggle|blink|timer|temperature|humidity|brightness|occupancy|status|why|explain|automation|rule)\b/.test(
+      text,
+    )
+  ) {
+    return null;
+  }
+  if (/^(?:hi+|hello+|hey+|yo|hiya|howdy|sup|hola|namaste|namaskar|good (?:morning|afternoon|evening|day))(?: griha| there| buddy| friend)?$/.test(text)) {
+    return "Hey! I'm right here. Want me to switch a light, check the room, or explain something?";
+  }
+  if (/^(?:how are you|how's it going|how do you do|how are things|what's up|whats up)$/.test(text)) {
+    return "All good here — everything runs locally and the sensors are reporting. What can I do for you?";
+  }
+  if (/^(?:who are you|what are you|what's your name|whats your name|your name|introduce yourself)$/.test(text)) {
+    return "I'm Griha, your local room assistant. I run entirely on this computer, and I control the lights and fan.";
+  }
+  if (/^(?:thanks|thank you|thx|ty|cheers|much appreciated|appreciate it)$/.test(text)) {
+    return "Any time. Anything else I can do for you?";
+  }
+  if (/^(?:bye|goodbye|see you|see ya|later|good night griha)$/.test(text)) {
+    return "See you! I'll keep watching the room.";
+  }
+  return null;
+}
 
 
 export function detectSensor(text: string): SensorType | undefined {
@@ -256,6 +287,11 @@ export function parseIntentFallback(rawText: string): ParsedIntent {
       confidence: 0.95,
       reply: REFUSAL_REPLIES[refusal],
     };
+  }
+
+  const social = parseSocialFallback(text);
+  if (social) {
+    return { intent: "CHAT", confidence: 0.99, reply: social };
   }
 
   if (/^(?:why|how come)\b|\bwhy did\b|\bwhy was\b|\bwhy is\b|\bexplain\b|\breason\b/.test(text)) {

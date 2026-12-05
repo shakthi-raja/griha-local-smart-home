@@ -30,6 +30,7 @@ const intentSchema = z.object({
     "QUERY_SENSOR",
     "QUERY_HISTORY",
     "EXPLAIN_ACTION",
+    "CHAT",
     "UNKNOWN",
   ]),
   confidence: z.number().min(0).max(1).optional(),
@@ -197,6 +198,8 @@ function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
       return { intent: "EXPLAIN_ACTION", confidence, device, reply: raw.reply };
     case "CREATE_AUTOMATION":
       return { intent: "CREATE_AUTOMATION", confidence, device, reply: raw.reply };
+    case "CHAT":
+      return { intent: "CHAT", confidence: Math.max(confidence, 0.6), reply: raw.reply };
     case "UNKNOWN":
     default:
       return {
@@ -210,6 +213,25 @@ function normalizeIntent(raw: RawIntent, text: string): ParsedIntent | null {
 }
 
 const EXPLAIN_PATTERN = /^(?:why|how come|explain|what caused|what made)\b|\bwhy (?:did|was|is)\b/i;
+
+/**
+ * True when the utterance clearly does not ask the home to do anything. Keeps
+ * greetings/opinions/questions out of the intent model (they are answered by
+ * the chat model directly), while every device/action word still goes through
+ * the deterministic parser or the intent model.
+ */
+function looksConversational(text: string): boolean {
+  const value = text.toLowerCase();
+  if (value.length > 220) return false;
+  if (
+    /\b(?:light|lights|lamp|lamps|fan|light[123]|ceiling|desk|ambient|turn|switch|toggle|blink|flash|timer|delay|automation|rule|status|temperature|humidity|brightness|occupancy|motion|sensor|scene|everything|good night|explain|why)\b/.test(
+      value,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * Unambiguous utterances are handled instantly by the deterministic parser.
@@ -235,6 +257,7 @@ function isFastPathCandidate(parsed: ParsedIntent, text: string): boolean {
     case "SCENE":
     case "CANCEL_EFFECT":
     case "HELP":
+    case "CHAT":
       return true;
     case "QUERY_SENSOR":
       return Boolean(parsed.sensor);
@@ -271,15 +294,26 @@ export async function parseUserIntent(text: string, signal?: AbortSignal): Promi
     return fallback;
   }
 
+  // Everything that mentions a device, an action, a sensor, a timer or a rule
+  // belongs to the LLM intent parser or the deterministic fallback. Anything
+  // else (small talk, general questions) goes straight to the chat model: one
+  // model call instead of two, so "tell me a joke" does not wait twice.
+  if (looksConversational(text)) {
+    return { parsed: { intent: "CHAT", confidence: 0.7 }, source: "fast", latencyMs: 0 };
+  }
+
   if (!shouldUseLlm()) return fallback;
 
   try {
+    // The fast model is ~3x quicker on this CPU; the compact prompt and a
+    // small output budget keep the interactive parse around 1-3 s warm.
     const result = await ollamaJson({
+      model: config.OLLAMA_FAST_MODEL,
       system: INTENT_SYSTEM_PROMPT,
       user: text,
       schema: intentSchema,
-      numPredict: 130,
-      timeoutMs: 25_000,
+      numPredict: 80,
+      timeoutMs: config.LLM_INTENT_TIMEOUT_MS,
       signal,
     });
     const normalized = normalizeIntent(result.data, text);
