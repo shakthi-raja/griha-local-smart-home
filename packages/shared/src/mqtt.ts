@@ -93,7 +93,14 @@ export type TouchControl = DeviceName | "all_lights";
 export interface TouchEvent {
   device_id: string;
   event: "touch";
-  control: TouchControl;
+  /** Target device. Firmware may send `device` instead, or only `channel`. */
+  control?: TouchControl;
+  device?: TouchControl;
+  /** TTP224 channel 1-4 (TOUCH1..4 -> light1, light2, light3, fan). */
+  channel?: number;
+  gpio?: number;
+  /** Defaults to TOGGLE. */
+  action?: "TOGGLE" | "ON" | "OFF";
   value: boolean;
   ts?: string;
 }

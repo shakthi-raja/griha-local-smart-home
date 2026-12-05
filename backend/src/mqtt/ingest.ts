@@ -162,9 +162,32 @@ function touchTargetState(control: string): DeviceState | null {
   return current === "ON" ? "OFF" : "ON";
 }
 
+/** Default TTP224 channel wiring (TOUCH1..4 -> ceiling, desk, ambient, fan). */
+const TOUCH_CHANNELS: Record<number, string> = { 1: "light1", 2: "light2", 3: "light3", 4: "fan" };
+
+/**
+ * Which device a touch event targets. Accepts the contract field `control`,
+ * the firmware's `device` field, or only a `channel` number (1-4).
+ */
+export function resolveTouchControl(payload: Record<string, unknown>): string | undefined {
+  const named = asString(payload.control) ?? asString(payload.device);
+  if (named) return named.trim().toLowerCase();
+  const channel = typeof payload.channel === "number" ? payload.channel : Number(payload.channel);
+  return Number.isInteger(channel) ? TOUCH_CHANNELS[channel] : undefined;
+}
+
+/** Optional explicit action: TOGGLE (default), ON or OFF. */
+function touchAction(payload: Record<string, unknown>): "TOGGLE" | DeviceState {
+  const action = asString(payload.action)?.toUpperCase();
+  return action === "ON" || action === "OFF" ? action : "TOGGLE";
+}
+
 async function handleTouch(payload: Record<string, unknown>): Promise<void> {
-  const control = asString(payload.control);
-  if (!control) return;
+  const control = resolveTouchControl(payload);
+  if (!control) {
+    logger.warn({ payload }, "Touch event without control/device/channel - ignoring");
+    return;
+  }
   const deviceId = asString(payload.device_id);
   const pressed = asBoolean(payload.value);
 
@@ -181,7 +204,9 @@ async function handleTouch(payload: Record<string, unknown>): Promise<void> {
   // Only a press toggles a device; a release (value:false) is just logged.
   if (pressed === false) return;
 
-  const targetState = touchTargetState(control);
+  const action = touchAction(payload);
+  const targetState: DeviceState | null =
+    action === "TOGGLE" ? touchTargetState(control) : isDeviceName(control) || control === "all_lights" ? action : null;
   if (targetState === null) {
     logger.warn({ control }, "Touch event with unknown control - ignoring");
     return;
