@@ -4,6 +4,7 @@ import { AppError } from "../errors";
 import {
   cancelEffect,
   getActiveEffect,
+  getActiveEffects,
   getEffect,
   startBlinkEffect,
   startTimedAction,
@@ -50,7 +51,7 @@ export async function effectRoutes(app: FastifyInstance): Promise<void> {
     return effect;
   });
 
-  app.get("/effects/active", async () => ({ active: getActiveEffect() }));
+  app.get("/effects/active", async () => ({ active: getActiveEffect(), all: getActiveEffects() }));
 
   app.get("/effects/:id", async (request) => {
     const params = request.params as { id: string };

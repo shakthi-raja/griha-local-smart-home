@@ -28,7 +28,7 @@ import { recordTimerEvent } from "./metricsService";
  * - delayed: apply a single state after a delay ("turn the fan off in 2 min").
  *
  * The LLM / deterministic parser only produces parameters; this service owns
- * safety: hard caps, one timed job at a time, cancel support, restore/override
+ * safety: hard caps, one timed job per device at a time, cancel support, restore/override
  * cleanup where relevant, and an event-log trail.
  *
  * Persistence: every started effect gets a row in `scheduled_effects` and its
@@ -45,7 +45,10 @@ export const EFFECT_LIMITS = {
   maxCycles: 20,
   maxTotalMs: 60_000,
   minDelayMs: 1_000,
-  maxDelayMs: 300_000,
+  /** Timers can be scheduled up to 24 h ahead ("turn on the lights at 7 pm"). */
+  maxDelayMs: 86_400_000,
+  /** Upper bound on simultaneously running timers/effects. */
+  maxConcurrent: 8,
   defaultCycles: 3,
   defaultIntervalMs: 1000,
 } as const;
@@ -103,7 +106,8 @@ export interface TimedActionInput {
 }
 
 let nextEffectId = 1;
-let activeRuntime: Runtime | null = null;
+/** Running jobs by effect id. Jobs may run concurrently on disjoint devices. */
+const activeRuntimes = new Map<number, Runtime>();
 const effects = new Map<number, EffectStateDto>();
 
 /** Sleep that wakes immediately when the active job is cancelled. */
@@ -130,10 +134,19 @@ function requireInt(value: number | undefined, fallback: number, min: number, ma
   return value;
 }
 
-function ensureIdle(): void {
-  if (activeRuntime !== null) {
+/** A device can only be driven by one job at a time; other devices are free. */
+function ensureDevicesFree(targets: DeviceName[]): void {
+  for (const runtime of activeRuntimes.values()) {
+    if (runtime.targets.some((device) => targets.includes(device))) {
+      throw AppError.conflict(
+        `A timed job is already running on ${runtime.state.target} - wait for it to finish or cancel it.`,
+        "EFFECT_BUSY",
+      );
+    }
+  }
+  if (activeRuntimes.size >= EFFECT_LIMITS.maxConcurrent) {
     throw AppError.conflict(
-      "A timed action/effect is already running - wait for it to finish or cancel it.",
+      `Too many timers are running (${EFFECT_LIMITS.maxConcurrent}) - cancel one first.`,
       "EFFECT_BUSY",
     );
   }
@@ -186,7 +199,7 @@ function createRuntime(
     waitMs: options.waitMs ?? null,
     waiters: new Set(),
   };
-  activeRuntime = runtime;
+  activeRuntimes.set(effectId, runtime);
   effects.set(effectId, state);
   return runtime;
 }
@@ -679,9 +692,9 @@ export async function restoreScheduledEffects(
     rearmedEffects: [],
   };
 
-  if (activeRuntime !== null) {
+  if (activeRuntimes.size > 0) {
     logger.warn(
-      { effectId: activeRuntime.state.effect_id },
+      { effectIds: [...activeRuntimes.keys()] },
       "Skipping scheduled-effect restore: a job is already active in memory",
     );
     return summary;
@@ -711,40 +724,46 @@ export async function restoreScheduledEffects(
     return summary;
   }
 
-  // One-active-job rule: the newest row (started_at latest, effect_id breaks
-  // ties) is the legitimate owner of the single in-memory timer.
+  // Jobs run concurrently on disjoint devices, so every running row is
+  // recovered. If two rows drive the same device (only possible with rows
+  // written by an older single-job build), the newest one wins.
   const ordered = [...running].sort(
-    (a, b) => a.started_at.getTime() - b.started_at.getTime() || a.effect_id - b.effect_id,
+    (a, b) => b.started_at.getTime() - a.started_at.getTime() || b.effect_id - a.effect_id,
   );
-  const keep = ordered.pop();
-  if (!keep) return summary;
-  for (const stale of ordered) {
+  const claimed = new Map<string, ScheduledEffectRow>();
+  for (const row of ordered) {
+    const rowTargets = await resolveTargets(row.target).catch(() => [] as DeviceName[]);
+    const keep = rowTargets.map((device) => claimed.get(device)).find((owner) => owner !== undefined);
+    if (keep) {
+      try {
+        await markSuperseded(row, keep);
+        summary.superseded += 1;
+      } catch (err) {
+        logger.error({ err, effectId: row.effect_id }, "Could not mark superseded scheduled effect");
+        summary.failed += 1;
+      }
+      continue;
+    }
+    for (const device of rowTargets) claimed.set(device, row);
+
+    const plan = planRestore(row);
     try {
-      await markSuperseded(stale, keep);
-      summary.superseded += 1;
+      if (plan.kind === "complete-now") {
+        if (await completeOverdueEffect(row)) summary.completed += 1;
+        else summary.failed += 1;
+      } else if (plan.kind === "rearm") {
+        await rearmTimedEffect(row, plan.delay_ms);
+        summary.rearmed += 1;
+        summary.rearmedEffects.push({ effect_id: row.effect_id, delay_ms: plan.delay_ms });
+      } else {
+        await restoreInterruptedBlink(row);
+        summary.interrupted += 1;
+      }
     } catch (err) {
-      logger.error({ err, effectId: stale.effect_id }, "Could not mark superseded scheduled effect");
+      logger.error({ err, effectId: row.effect_id, plan: plan.kind }, "Could not restore scheduled effect");
+      await persistRowStatus(row.effect_id, "failed", errorCodeFor(err));
       summary.failed += 1;
     }
-  }
-
-  const plan = planRestore(keep);
-  try {
-    if (plan.kind === "complete-now") {
-      if (await completeOverdueEffect(keep)) summary.completed += 1;
-      else summary.failed += 1;
-    } else if (plan.kind === "rearm") {
-      await rearmTimedEffect(keep, plan.delay_ms);
-      summary.rearmed += 1;
-      summary.rearmedEffects.push({ effect_id: keep.effect_id, delay_ms: plan.delay_ms });
-    } else {
-      await restoreInterruptedBlink(keep);
-      summary.interrupted += 1;
-    }
-  } catch (err) {
-    logger.error({ err, effectId: keep.effect_id, plan: plan.kind }, "Could not restore scheduled effect");
-    await persistRowStatus(keep.effect_id, "failed", errorCodeFor(err));
-    summary.failed += 1;
   }
 
   logger.info(
@@ -765,7 +784,6 @@ export async function restoreScheduledEffects(
 
 /** Blink a device or group N times, then restore the previous states. */
 export async function startBlinkEffect(input: BlinkEffectBody): Promise<EffectStateDto> {
-  ensureIdle();
   const target = validateTarget(input.device ?? "all_lights");
   const cycles = requireInt(input.cycles, EFFECT_LIMITS.defaultCycles, 1, EFFECT_LIMITS.maxCycles, "cycles");
   const onMs = requireInt(
@@ -790,6 +808,7 @@ export async function startBlinkEffect(input: BlinkEffectBody): Promise<EffectSt
   }
 
   const targets = await resolveTargets(target);
+  ensureDevicesFree(targets);
   const restoreStates: Partial<Record<DeviceName, DeviceState>> = {};
   for (const device of targets) {
     const current = deviceStore.get(device)?.state;
@@ -819,7 +838,6 @@ export async function startBlinkEffect(input: BlinkEffectBody): Promise<EffectSt
 
 /** "Turn X on, then off after N seconds" / "turn X off in N minutes". */
 export async function startTimedAction(input: TimedActionInput): Promise<EffectStateDto> {
-  ensureIdle();
   const target = validateTarget(input.target);
   const delayMs = requireInt(input.delay_ms, 0, EFFECT_LIMITS.minDelayMs, EFFECT_LIMITS.maxDelayMs, "delay_ms");
   if (input.final_state !== "ON" && input.final_state !== "OFF") {
@@ -833,6 +851,7 @@ export async function startTimedAction(input: TimedActionInput): Promise<EffectS
   const initial = input.initial_state ?? null;
 
   const targets = await resolveTargets(target);
+  ensureDevicesFree(targets);
   const runtime = createRuntime(
     target,
     { kind: "timed", initial, final: input.final_state, delayMs },
@@ -969,7 +988,7 @@ async function finalize(runtime: Runtime, options: { restore: boolean }): Promis
   }
 
   effect.finished_at = new Date().toISOString();
-  activeRuntime = null;
+  activeRuntimes.delete(effect.effect_id);
   await persistEffectFinished(runtime);
   const label =
     runtime.spec.kind === "blink"
@@ -1000,23 +1019,42 @@ export function getEffect(effectId: number): EffectStateDto | null {
   return effects.get(effectId) ?? null;
 }
 
+/** All running jobs, oldest first. */
+export function getActiveEffects(): EffectStateDto[] {
+  return [...activeRuntimes.values()].map((runtime) => runtime.state);
+}
+
+/** The most recently started running job (kept for single-job callers). */
 export function getActiveEffect(): EffectStateDto | null {
-  return activeRuntime?.state ?? null;
+  const all = getActiveEffects();
+  return all[all.length - 1] ?? null;
 }
 
 export function cancelEffect(effectId: number): boolean {
-  if (!activeRuntime || activeRuntime.state.effect_id !== effectId) return false;
-  activeRuntime.cancelled = true;
+  const runtime = activeRuntimes.get(effectId);
+  if (!runtime || runtime.cancelled) return false;
+  runtime.cancelled = true;
   recordTimerEvent("cancelled");
   void persistRowStatus(effectId, "cancelled", null);
-  for (const waiter of activeRuntime.waiters) waiter();
-  activeRuntime.waiters.clear();
+  for (const waiter of runtime.waiters) waiter();
+  runtime.waiters.clear();
   return true;
 }
 
+/**
+ * Cancel running jobs. With `devices`, only jobs touching one of them are
+ * cancelled; without it, every running job is cancelled.
+ */
+export function cancelActiveEffects(devices?: DeviceName[]): EffectStateDto[] {
+  const cancelled: EffectStateDto[] = [];
+  for (const runtime of [...activeRuntimes.values()]) {
+    if (devices && devices.length > 0 && !runtime.targets.some((device) => devices.includes(device))) continue;
+    if (cancelEffect(runtime.state.effect_id)) cancelled.push(runtime.state);
+  }
+  return cancelled;
+}
+
 export function cancelActiveEffect(): { cancelled: boolean; effect: EffectStateDto | null } {
-  if (!activeRuntime) return { cancelled: false, effect: null };
-  const state = activeRuntime.state;
-  cancelEffect(state.effect_id);
-  return { cancelled: true, effect: state };
+  const cancelled = cancelActiveEffects();
+  return { cancelled: cancelled.length > 0, effect: cancelled[cancelled.length - 1] ?? null };
 }
