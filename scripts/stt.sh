@@ -9,9 +9,14 @@
 # All diagnostics go to stderr; a non-zero exit means transcription failed.
 #
 # Env overrides:
-#   WHISPER_MODEL    absolute path to a ggml model   (default llm/models/ggml-base.en.bin)
-#   WHISPER_THREADS  cpu threads for inference       (default: 3, or nproc if smaller)
-#   WHISPER_PROMPT   initial prompt / vocabulary bias (default: smart-home terms)
+#   WHISPER_MODEL      ggml model (default ggml-tiny.en.bin; falls back to
+#                      ggml-base.en.bin when tiny.en is not downloaded)
+#   WHISPER_THREADS    CPU threads for inference (default 3, or nproc if smaller)
+#   WHISPER_PROMPT     initial prompt / vocabulary bias (domain device names)
+#   WHISPER_AUDIO_CTX  encoder window in 20 ms frames (default 768 = 15.36 s,
+#                      0 = model default 1500 = 30 s). Smaller = faster encoder,
+#                      less acoustic context; command clips are 2-6 s.
+#   WHISPER_BEAM       beam size (default 1 = greedy decoding; 5 = cli default)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -20,7 +25,7 @@ script_dir="$(cd "$(dirname "$script_path")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 
 usage() {
-  sed -n '2,14p' "$script_path" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,21p' "$script_path" | sed 's/^# \{0,1\}//' >&2
 }
 
 if [[ $# -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
@@ -40,7 +45,20 @@ if [[ ! -f "$input" ]]; then
 fi
 
 whisper_bin="$repo_root/llm/whisper.cpp/build/bin/whisper-cli"
-model="${WHISPER_MODEL:-$repo_root/llm/models/ggml-base.en.bin}"
+tiny_model="$repo_root/llm/models/ggml-tiny.en.bin"
+base_model="$repo_root/llm/models/ggml-base.en.bin"
+
+# Default to tiny.en: device words (light1/light2/light3/fan/ceiling light)
+# survive the same as with base.en on the command benchmark, at roughly half the
+# latency. Fall back to base.en when tiny.en is missing, so a checkout without
+# the optional tiny download still works out of the box.
+if [[ -n "${WHISPER_MODEL:-}" ]]; then
+  model="$WHISPER_MODEL"
+elif [[ -e "$tiny_model" ]]; then
+  model="$tiny_model"
+else
+  model="$base_model"
+fi
 
 for required in "$whisper_bin" "$model"; do
   if [[ ! -e "$required" ]]; then
@@ -63,10 +81,20 @@ else
   threads="$WHISPER_THREADS"
 fi
 
-# Bias the decoder towards this project's vocabulary: without it the base model
+# Decoder is greedy by default: whisper-cli's beam search (5 beams) costs real
+# time on longer clips and changed none of the benchmark transcripts.
+beam="${WHISPER_BEAM:-1}"
+
+# ~15.4 s encoder window (768 * 20 ms): enough for a spoken command plus
+# pauses, and roughly halves the encoder cost vs the model's 30 s window.
+# Set WHISPER_AUDIO_CTX=0 for the full 30 s window if a clip is longer.
+audio_ctx="${WHISPER_AUDIO_CTX:-768}"
+
+# Bias the decoder towards this project's vocabulary: without it the model
 # hears "fan one" as "FAM 1"; with it it prints "fan1", which matches the
-# device names the backend expects.
-initial_prompt="${WHISPER_PROMPT-Smart home voice commands. Devices: light1, light2, light3, fan. Sensors: temperature, humidity, brightness, occupancy. Commands: turn on, turn off, set, what is, why did.}"
+# device names the backend expects. The example commands also stop tiny.en
+# from hearing "blink the ceiling light three times" as "ceiling late".
+initial_prompt="${WHISPER_PROMPT-Smart home voice commands. Devices: light1, light2, light3, ceiling light, desk lamp, ambient light, fan. Commands: turn on the ceiling light, turn off the ceiling light, blink the ceiling light three times, set brightness, what is the temperature, why did.}"
 
 tmp_wav="$(mktemp "${TMPDIR:-/tmp}/whisper-stt.XXXXXX.wav")"
 cleanup() { rm -f "$tmp_wav"; }
@@ -87,11 +115,19 @@ whisper_args=(
   --threads "$threads"
   --no-timestamps
   --no-prints
+  --beam-size "$beam"
 )
+if [[ "$audio_ctx" != "0" ]]; then
+  whisper_args+=(--audio-ctx "$audio_ctx")
+fi
 if [[ -n "$initial_prompt" ]]; then
   whisper_args+=(--prompt "$initial_prompt")
 fi
 
-"$whisper_bin" "${whisper_args[@]}" 2>/dev/null \
-  | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-  | awk 'NF'   # drop blank lines and always terminate the transcript with \n
+if ! "$whisper_bin" "${whisper_args[@]}" 2>/dev/null \
+      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+      | awk 'NF'; then   # drop blank lines and always terminate the transcript with \n
+  echo "error: whisper-cli failed to transcribe: $input" >&2
+  echo "error: try WHISPER_MODEL=$base_model or WHISPER_AUDIO_CTX=0" >&2
+  exit 1
+fi
