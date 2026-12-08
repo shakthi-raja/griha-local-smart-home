@@ -166,7 +166,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Brightness",
+      "title": "Raw brightness",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb-smarthome"
@@ -190,7 +190,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "lux",
+          "unit": "suffix: ADC",
           "decimals": 0,
           "color": {
             "mode": "thresholds"
@@ -244,7 +244,7 @@
             "type": "influxdb",
             "uid": "influxdb-smarthome"
           },
-          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"occupancy\")\n  |> map(fn: (r) => ({ r with _value: if r._value then 1.0 else 0.0 }))\n  |> keep(columns: [\"_time\", \"_value\"])",
+          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"occupancy\")\n  |> map(fn: (r) => ({ r with _value: if r._value then 1.0 else 0.0 }))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
           "rawQuery": true
         }
       ],
@@ -325,11 +325,11 @@
             "type": "influxdb",
             "uid": "influxdb-smarthome"
           },
-          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"temperature\")\n  |> aggregateWindow(every: 1m, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
+          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"temperature\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
           "rawQuery": true
         }
       ],
-      "description": "1-minute average from InfluxDB.",
+      "description": "Average per time bucket from InfluxDB (bucket size follows the selected range).",
       "fieldConfig": {
         "defaults": {
           "unit": "celsius",
@@ -391,7 +391,7 @@
             "type": "influxdb",
             "uid": "influxdb-smarthome"
           },
-          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"humidity\")\n  |> aggregateWindow(every: 1m, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
+          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"humidity\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
           "rawQuery": true
         }
       ],
@@ -439,7 +439,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Brightness \u2014 last 6 h",
+      "title": "Raw brightness \u2014 last 6 h",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb-smarthome"
@@ -457,14 +457,14 @@
             "type": "influxdb",
             "uid": "influxdb-smarthome"
           },
-          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"brightness\")\n  |> aggregateWindow(every: 1m, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
+          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"brightness\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])",
           "rawQuery": true
         }
       ],
-      "description": "LDR lux readings; the lighting automation triggers below its configured threshold.",
+      "description": "Raw LDR readings (ESP32 ADC, 0-4095, higher is brighter); the lighting automation triggers below its configured threshold.",
       "fieldConfig": {
         "defaults": {
-          "unit": "lux",
+          "unit": "suffix: ADC",
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
@@ -523,7 +523,7 @@
             "type": "influxdb",
             "uid": "influxdb-smarthome"
           },
-          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"occupancy\")\n  |> map(fn: (r) => ({ r with _value: if r._value then \"Occupied\" else \"Empty\" }))\n  |> keep(columns: [\"_time\", \"_value\"])",
+          "query": "from(bucket: \"smarthome\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"sensor_readings\" and r._field == \"occupancy\")\n  |> map(fn: (r) => ({ r with _value: if r._value then 1.0 else 0.0 }))\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n  |> map(fn: (r) => ({ r with _value: if r._value > 0.5 then \"Occupied\" else \"Empty\" }))\n  |> keep(columns: [\"_time\", \"_value\"])",
           "rawQuery": true
         }
       ],
@@ -590,7 +590,8 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT device_key AS \"Device\", device_name AS \"Name\", current_state AS \"State\",\n       IF(controller_online, 'online', 'offline') AS \"Link\",\n       DATE_FORMAT(last_seen_at, '%H:%i:%s') AS \"Last seen\"\n  FROM v_device_status\n ORDER BY device_key"
+          "rawSql": "SELECT device_key AS \"Device\", device_name AS \"Name\", current_state AS \"State\",\n       IF(controller_online, 'online', 'offline') AS \"Link\",\n       DATE_FORMAT(last_seen_at, '%H:%i:%s') AS \"Last seen\"\n  FROM v_device_status\n ORDER BY device_key",
+          "query": ""
         }
       ],
       "fieldConfig": {
@@ -676,7 +677,8 @@
           },
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT MIN(CONVERT_TZ(requested_at, '+05:30', '+00:00')) AS \"time\",\n       COUNT(*) AS \"all commands\",\n       SUM(triggered_by = 'automation') AS \"automation\",\n       SUM(execution_status IN ('ERROR','TIMEOUT')) AS \"failed\"\n  FROM device_actions\n WHERE $__timeFilter(requested_at)\n GROUP BY DATE_FORMAT(requested_at, '%Y-%m-%d %H:00:00')\n ORDER BY 1"
+          "rawSql": "SELECT MIN(CONVERT_TZ(requested_at, '+05:30', '+00:00')) AS \"time\",\n       COUNT(*) AS \"all commands\",\n       SUM(triggered_by = 'automation') AS \"automation\",\n       SUM(execution_status IN ('ERROR','TIMEOUT')) AS \"failed\"\n  FROM device_actions\n WHERE $__timeFilter(requested_at)\n GROUP BY DATE_FORMAT(requested_at, '%Y-%m-%d %H:00:00')\n ORDER BY 1",
+          "query": ""
         }
       ],
       "fieldConfig": {
@@ -737,7 +739,8 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT DATE_FORMAT(occurred_at, '%d %b %H:%i:%s') AS \"Time\",\n       event_type AS \"Type\", description AS \"Description\", source AS \"Source\"\n  FROM events\n ORDER BY occurred_at DESC\n LIMIT 15"
+          "rawSql": "SELECT DATE_FORMAT(occurred_at, '%d %b %H:%i:%s') AS \"Time\",\n       event_type AS \"Type\", description AS \"Description\", source AS \"Source\"\n  FROM events\n ORDER BY occurred_at DESC\n LIMIT 15",
+          "query": ""
         }
       ],
       "fieldConfig": {
@@ -783,7 +786,8 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT rule_name AS \"Rule\", source AS \"Source\",\n       IF(is_active, 'yes', 'no') AS \"Active\",\n       evaluation_count AS \"Evaluations\", matched_count AS \"Matched\",\n       executed_count AS \"Executed\", deduped_count AS \"Deduped\",\n       COALESCE(execution_rate_pct, 0) AS \"Execution %\",\n       DATE_FORMAT(last_evaluated_at, '%d %b %H:%i:%s') AS \"Last evaluated\"\n  FROM v_rule_effectiveness\n ORDER BY rule_id"
+          "rawSql": "SELECT rule_name AS \"Rule\", source AS \"Source\",\n       IF(is_active, 'yes', 'no') AS \"Active\",\n       evaluation_count AS \"Evaluations\", matched_count AS \"Matched\",\n       executed_count AS \"Executed\", deduped_count AS \"Deduped\",\n       COALESCE(execution_rate_pct, 0) AS \"Execution %\",\n       DATE_FORMAT(last_evaluated_at, '%d %b %H:%i:%s') AS \"Last evaluated\"\n  FROM v_rule_effectiveness\n ORDER BY rule_id",
+          "query": ""
         }
       ],
       "fieldConfig": {
